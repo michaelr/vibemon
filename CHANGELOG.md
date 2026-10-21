@@ -8,6 +8,11 @@ All notable changes to this project are recorded here.
 
 - A sandbox running on a node without its template build (resumed off its holder from the object store, or adopted in a handover) no longer loses its paused state: every pause now carries the build's kernel `init=` as `paused/<id>/boot-init.json`. Before, its next filesystem-only, GPU, or `memory: false` resume answered 404 and the driver marked the sandbox killed, and its pauses stopped uploading to the object store
 - Snapshot templates (`POST /sandboxes/{id}/snapshots`, fork) keep the source template's start and ready commands and agent digest. Before, cold boots from a snapshot and the memory snapshot regenerated for filesystem snapshots or other CPU baselines skipped the template's service, `fromTemplate` builds on a snapshot inherited no start command, and every such build refreshed the guest agent
+- macOS: sandboxes created, resumed, or forked from a snapshot after the host slept since its capture keep a continuous guest clock. The VMM derived HVF vtimer offsets from the host's `CNTVCT_EL0`, which keeps counting while macOS sleeps, but HVF computes the guest counter from `mach_absolute_time()`, which does not; each such restore stepped the guest counter back by the host's sleep in between. Guest processes running since before the capture, envd among them, then saw their timers fire early: envd killed every command whose timeout was shorter than the leftover gap at once (`signal: killed`, exit -1, no output)
+
+### Breaking Changes
+
+- Snapshot format version is 5: HVF snapshots taken before the guest clock fix above recorded their guest counter ahead by the host's sleep since boot, and restoring them with the fix would jump guest time forward by that much. v4 snapshots (templates, snapshot templates, and paused sandboxes) are rejected with recapture required, so existing templates must be rebuilt
 
 ## 0.4.0
 

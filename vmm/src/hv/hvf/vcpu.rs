@@ -264,13 +264,17 @@ impl Vcpu {
 		self.apply_pending_mmio()
 	}
 
-	/// Read the host virtual counter (`CNTVCT_EL0`) — the same timebase the HVF
-	/// vtimer offset is expressed in, so deltas need no unit conversion.
-	fn host_cntvct() -> u64 {
-		let cnt: u64;
-		// SAFETY: CNTVCT_EL0 is unconditionally readable at EL0 on aarch64.
-		unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt, options(nostack, nomem)) };
-		cnt
+	/// The host time HVF's vtimer offset is relative to: the guest reads
+	/// `CNTVCT_EL0 = mach_absolute_time() - vtimer_offset` (`hv_vcpu.h`).
+	/// Not the host's own `CNTVCT_EL0`: on macOS that one keeps counting while the
+	/// host sleeps and `mach_absolute_time` does not, so offsets derived from it
+	/// stepped every fork's guest counter back by the host sleep since capture.
+	fn host_vtimer_base() -> u64 {
+		unsafe extern "C" {
+			fn mach_absolute_time() -> u64;
+		}
+		// SAFETY: libSystem's mach_absolute_time takes no arguments and cannot fail.
+		unsafe { mach_absolute_time() }
 	}
 
 	/// Freeze the VM's guest counter as this vCPU parks for a pause. HVF keeps
@@ -278,7 +282,7 @@ impl Vcpu {
 	/// stops it), so without this the guest would see the entire pause as a
 	/// forward `CNTVCT` jump on resume and stall or panic seconds later.
 	pub(crate) fn freeze_vtimer(&self) {
-		self.clock.freeze(Self::host_cntvct());
+		self.clock.freeze(Self::host_vtimer_base());
 	}
 
 	/// Resume the VM's guest counter as this vCPU leaves a pause (or starts
@@ -287,7 +291,7 @@ impl Vcpu {
 	pub(crate) fn thaw_vtimer(&self) -> Result<()> {
 		self
 			.inner
-			.set_vtimer_offset(self.clock.thaw(Self::host_cntvct()))?;
+			.set_vtimer_offset(self.clock.thaw(Self::host_vtimer_base()))?;
 		Ok(())
 	}
 

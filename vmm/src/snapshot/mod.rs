@@ -42,10 +42,12 @@ use crate::{
 /// Snapshot format version (postcard-encoded).
 ///
 /// Bumped to 3 to add serialized libslirp state for virtio user-mode
-/// networking, and to 4 because HVF vCPU state now records the frozen guest
-/// counter instead of a raw vtimer offset; older snapshots are unsupported and
-/// must be recaptured.
-pub const SNAPSHOT_VERSION: u32 = 4;
+/// networking, to 4 because HVF vCPU state now records the frozen guest
+/// counter instead of a raw vtimer offset, and to 5 because HVF snapshots
+/// before it recorded that counter against the host's `CNTVCT_EL0` instead of
+/// HVF's `mach_absolute_time` base (ahead by the host's sleep since boot);
+/// older snapshots are unsupported and must be recaptured.
+pub const SNAPSHOT_VERSION: u32 = 5;
 
 const DELTA_PAGE_SIZE: u64 = 4096;
 const DELTA_PAGE_USIZE: usize = DELTA_PAGE_SIZE as usize;
