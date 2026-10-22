@@ -110,11 +110,16 @@ enum Backend {
 /// Allocates per-VM network attachments.
 #[derive(Debug)]
 pub struct NetManager {
-	backend: Backend,
+	backend:  Backend,
+	/// Set by [`Self::shutdown`]: the node process is exiting, and the VMMs
+	/// of leases dropped from now on keep running for the next process to
+	/// adopt, so their TAPs must stay.
+	stopping: AtomicBool,
 }
 
 /// Network attachment of one VM; releasing it recycles the TAP into the ready
-/// pool or tears it down; dropping it tears it down.
+/// pool or tears it down; dropping it tears it down, except once the node is
+/// shutting down.
 #[derive(Debug)]
 pub struct NetLease {
 	tap:        Option<TapLease>,
@@ -160,7 +165,7 @@ impl NetManager {
 				}
 			},
 		};
-		Ok(Arc::new(Self { backend }))
+		Ok(Arc::new(Self { backend, stopping: AtomicBool::new(false) }))
 	}
 
 	/// Capacity features advertised in gossip (`net-user` / `net-tap`).
@@ -290,7 +295,9 @@ impl NetManager {
 	}
 
 	/// Tears down the idle ready TAPs and stops refilling (node shutdown).
+	/// TAPs of running VMs stay: their VMMs outlive the node process.
 	pub async fn shutdown(self: &Arc<Self>) {
+		self.stopping.store(true, Ordering::Release);
 		let Backend::Tap { ready, slots, .. } = &self.backend else {
 			return;
 		};
@@ -517,9 +524,15 @@ fn teardown(manager: &Weak<NetManager>, lease: &TapLease) {
 
 impl Drop for NetLease {
 	fn drop(&mut self) {
-		if let Some(lease) = self.tap.take() {
-			teardown(&self.manager, &lease);
+		let Some(lease) = self.tap.take() else { return };
+		// Leases of running VMs are dropped when the node process exits (after
+		// shutdown, or once the manager itself is gone). Their VMMs keep running
+		// and restart recovery re-reserves the lease; deleting the TAP here made
+		// every VMM fail its next virtio-net read (EBADFD) and exit.
+		if self.manager.upgrade().is_none_or(|manager| manager.stopping.load(Ordering::Acquire)) {
+			return;
 		}
+		teardown(&self.manager, &lease);
 	}
 }
 
