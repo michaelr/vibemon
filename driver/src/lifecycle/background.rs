@@ -42,18 +42,27 @@ const ORPHAN_GRACE_MS: u64 = 120_000;
 /// How long routes on a node that left gossip gracefully survive: `vmon
 /// serve` shutdown leaves the VMMs running for the restarted node to adopt
 /// (ARCHITECTURE.md §8.2), so a restart must not kill its sandboxes. `Dead`
-/// (crashed or unreachable) nodes lose their routes immediately.
+/// (crashed or unreachable) nodes lose their routes immediately once the
+/// leader has settled ([`REJOIN_GRACE`]).
 const LEFT_NODE_GRACE: Duration = Duration::from_mins(1);
+/// How long a new leader waits before counting a node it doesn't know, or
+/// sees `Dead`, as lost. A restarted driver starts with an empty gossip view:
+/// the other nodes rejoin within seconds, and until then their routes would
+/// look lost and their running VMs, removed from the routes, orphaned.
+const REJOIN_GRACE: Duration = Duration::from_mins(2);
 
-/// When this leader first saw each node in gossip state `Left`.
+/// When this leader first saw each node in gossip state `Left`, and when its
+/// first pass ran.
 #[derive(Debug, Default)]
 pub struct Departures {
-	left_since: HashMap<NodeId, Instant>,
+	left_since:    HashMap<NodeId, Instant>,
+	leading_since: Option<Instant>,
 }
 
 impl Departures {
 	/// Records `Left` nodes (first sighting wins) and forgets the others.
 	fn observe(&mut self, states: impl IntoIterator<Item = (NodeId, MemberState)>, now: Instant) {
+		self.leading_since.get_or_insert(now);
 		let left: HashSet<NodeId> = states
 			.into_iter()
 			.filter(|(_, state)| *state == MemberState::Left)
@@ -72,12 +81,19 @@ impl Departures {
 			.get(&node)
 			.map_or(Duration::ZERO, |since| now - *since)
 	}
+
+	/// Whether this leader is still within [`REJOIN_GRACE`] of its first pass.
+	fn settling(&self, now: Instant) -> bool {
+		self
+			.leading_since
+			.is_none_or(|since| now - since < REJOIN_GRACE)
+	}
 }
 
 /// Whether routes on a node that is not `Alive` count as lost.
-fn node_lost(state: Option<MemberState>, left_for: Duration) -> bool {
+fn node_lost(state: Option<MemberState>, left_for: Duration, settling: bool) -> bool {
 	match state {
-		None | Some(MemberState::Dead) => true,
+		None | Some(MemberState::Dead) => !settling,
 		Some(MemberState::Left) => left_for >= LEFT_NODE_GRACE,
 		Some(MemberState::Alive | MemberState::Suspect) => false,
 	}
@@ -140,7 +156,12 @@ async fn run_reconciler(state: AppState) {
 	let mut departures = Departures::default();
 	let mut ticks = LeaderTicks::new(&state, RECONCILE_INTERVAL);
 	while let Some(is_leader) = ticks.tick().await {
-		if is_leader && let Err(error) = reconcile(&state, &mut departures).await {
+		if !is_leader {
+			// A later term starts its own rejoin grace.
+			departures = Departures::default();
+			continue;
+		}
+		if let Err(error) = reconcile(&state, &mut departures).await {
 			tracing::warn!(error = %error.message, "sandbox reconciliation failed");
 		}
 	}
@@ -241,6 +262,7 @@ pub async fn reconcile(state: &AppState, departures: &mut Departures) -> ApiResu
 				other => node_lost(
 					other.map(|(member_state, _)| *member_state),
 					departures.left_for(route.node_id, now_instant),
+					departures.settling(now_instant),
 				),
 			};
 			if gone {
@@ -416,13 +438,16 @@ mod tests {
 		let soon = t0 + Duration::from_secs(5);
 		departures.observe([(a, MemberState::Left), (b, MemberState::Dead)], soon);
 		assert_eq!(departures.left_for(a, soon), Duration::from_secs(5), "first sighting wins");
-		assert!(!node_lost(Some(MemberState::Left), departures.left_for(a, soon)));
-		assert!(node_lost(Some(MemberState::Dead), departures.left_for(b, soon)));
-		assert!(node_lost(None, Duration::ZERO), "unknown node");
-		assert!(!node_lost(Some(MemberState::Suspect), Duration::ZERO));
+		assert!(!node_lost(Some(MemberState::Left), departures.left_for(a, soon), false));
+		assert!(node_lost(Some(MemberState::Dead), departures.left_for(b, soon), false));
+		assert!(node_lost(None, Duration::ZERO, false), "unknown node");
+		assert!(!node_lost(Some(MemberState::Suspect), Duration::ZERO, false));
 
 		let late = t0 + LEFT_NODE_GRACE;
-		assert!(node_lost(Some(MemberState::Left), departures.left_for(a, late)), "never came back");
+		assert!(
+			node_lost(Some(MemberState::Left), departures.left_for(a, late), false),
+			"never came back"
+		);
 
 		// The node restarts (Alive again), then leaves once more: a fresh grace.
 		departures.observe([(a, MemberState::Alive)], late);
@@ -430,7 +455,34 @@ mod tests {
 		departures.observe([(a, MemberState::Left)], late);
 		assert!(!node_lost(
 			Some(MemberState::Left),
-			departures.left_for(a, late + Duration::from_secs(1))
+			departures.left_for(a, late + Duration::from_secs(1)),
+			false
 		));
+	}
+
+	/// Regression (2026-11-18): a restarted driver starts with an empty gossip
+	/// view, so the other nodes were unknown on its first pass; their running
+	/// sandboxes were marked killed within a second and their VMs killed as
+	/// orphans once the nodes rejoined.
+	#[test]
+	fn a_new_leader_waits_for_nodes_to_rejoin_before_declaring_them_lost() {
+		let t0 = Instant::now();
+		let mut departures = Departures::default();
+		assert!(departures.settling(t0), "before the first pass");
+		departures.observe([], t0);
+		let first_pass = t0 + Duration::from_secs(1);
+		assert!(departures.settling(first_pass));
+		assert!(
+			!node_lost(None, Duration::ZERO, departures.settling(first_pass)),
+			"not rejoined yet"
+		);
+		assert!(!node_lost(Some(MemberState::Dead), Duration::ZERO, departures.settling(first_pass)));
+
+		// Later passes keep the first pass's start.
+		departures.observe([], t0 + Duration::from_secs(30));
+		let settled = t0 + REJOIN_GRACE;
+		assert!(!departures.settling(settled));
+		assert!(node_lost(None, Duration::ZERO, departures.settling(settled)), "never rejoined");
+		assert!(node_lost(Some(MemberState::Dead), Duration::ZERO, departures.settling(settled)));
 	}
 }

@@ -8,6 +8,7 @@ All notable changes to this project are recorded here.
 
 - A sandbox running on a node without its template build (resumed off its holder from the object store, or adopted in a handover) no longer loses its paused state: every pause now carries the build's kernel `init=` as `paused/<id>/boot-init.json`. Before, its next filesystem-only, GPU, or `memory: false` resume answered 404 and the driver marked the sandbox killed, and its pauses stopped uploading to the object store
 - Snapshot templates (`POST /sandboxes/{id}/snapshots`, fork) keep the source template's start and ready commands and agent digest. Before, cold boots from a snapshot and the memory snapshot regenerated for filesystem snapshots or other CPU baselines skipped the template's service, `fromTemplate` builds on a snapshot inherited no start command, and every such build refreshed the guest agent
+- A restarted driver no longer kills the running sandboxes of the other nodes. Its gossip view starts empty, so on its first reconcile pass every other node was unknown: their routes were removed and their sandboxes marked killed within a second, and once the nodes rejoined their VMs were killed as orphans. A new leader now counts an unknown or `Dead` node as lost only after a 2-minute rejoin grace
 
 ## 0.4.0
 
