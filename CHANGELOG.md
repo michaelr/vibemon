@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Fixed
 
+- A sandbox's copy-on-write disk keeps what the guest flushed when its VMM dies without a pause (SIGKILL, crash). Guest flushes on the VMM-private overlay skipped the host fsync and also left the allocation bitmap only in memory, so every cluster first written since the VM started read the base again (zeroes, or the template's old data) once the VMM was gone, under intact ext4 metadata. Flushes now write the dirty bitmap words to the page cache (still no fsync)
 - A sandbox running on a node without its template build (resumed off its holder from the object store, or adopted in a handover) no longer loses its paused state: every pause now carries the build's kernel `init=` as `paused/<id>/boot-init.json`. Before, its next filesystem-only, GPU, or `memory: false` resume answered 404 and the driver marked the sandbox killed, and its pauses stopped uploading to the object store
 - Snapshot templates (`POST /sandboxes/{id}/snapshots`, fork) keep the source template's start and ready commands and agent digest. Before, cold boots from a snapshot and the memory snapshot regenerated for filesystem snapshots or other CPU baselines skipped the template's service, `fromTemplate` builds on a snapshot inherited no start command, and every such build refreshed the guest agent
 

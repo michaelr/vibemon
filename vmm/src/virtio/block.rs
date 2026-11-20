@@ -423,12 +423,21 @@ impl Backing<'_> {
 		)
 	)]
 	fn flush(&mut self) -> bool {
-		if self.volatile {
-			return true;
-		}
+		// A volatile overlay still writes its bitmap (page cache, no fsync):
+		// without it, clusters first written since the VMM started read the
+		// base again once the VMM dies unquiesced (SIGKILL, crash), and the
+		// node keeps such a disk as a disk-only pause.
 		#[cfg(not(target_os = "windows"))]
 		if let Some(cow) = self.cow.as_deref_mut() {
-			return cow.sync().is_ok();
+			return if self.volatile {
+				cow.persist()
+			} else {
+				cow.sync()
+			}
+			.is_ok();
+		}
+		if self.volatile {
+			return true;
 		}
 		self.disk.sync_all().is_ok()
 	}
@@ -496,9 +505,10 @@ impl Block {
 	/// ([`crate::disk_overlay`]) and serves it.
 	///
 	/// The overlay is private to this VM run, so guest flushes complete
-	/// without a host fsync: the disk only has to outlive the VMM through a
-	/// pause/snapshot, which persists the allocation bitmap when the device
-	/// quiesces, and the node syncs paused disks itself.
+	/// without a host fsync: they only write the allocation bitmap to the page
+	/// cache, which keeps the disk consistent with the guest's flushes if the
+	/// VMM dies (not across host power loss). A pause/snapshot persists the
+	/// bitmap when the device quiesces, and the node syncs paused disks itself.
 	#[cfg(not(target_os = "windows"))]
 	pub fn new_overlay(base: &Path, path: &Path) -> Result<Self> {
 		let overlay = Overlay::create(base, path).map_err(|e| {
@@ -1827,6 +1837,37 @@ mod tests {
 
 	fn guest_mem() -> GuestMemoryMmap {
 		GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1_0000)]).expect("guest memory")
+	}
+
+	/// A VMM that dies without quiescing (SIGKILL: no drop, no pause) leaves a
+	/// private overlay that still reads what the guest wrote before its last
+	/// flush; clusters written after it may read the base.
+	#[cfg(not(target_os = "windows"))]
+	#[test]
+	fn volatile_overlay_keeps_flushed_writes_when_the_vmm_dies() {
+		let dir = TestDir::new();
+		let base = dir.path().join("base.img");
+		std::fs::write(&base, vec![0u8; 4 * crate::disk_overlay::CLUSTER_SIZE as usize])
+			.expect("write base");
+		let disk = dir.path().join("rootfs.img");
+		let mut block = Block::new_overlay(&base, &disk).expect("overlay block");
+		let cluster = crate::disk_overlay::CLUSTER_SIZE;
+		block
+			.cow
+			.as_mut()
+			.expect("overlay")
+			.write_at(b"kept", cluster)
+			.expect("write");
+		let mut backing =
+			Backing { disk: &block.disk, cow: block.cow.as_mut(), volatile: block.volatile };
+		assert!(backing.flush(), "flush");
+		// The VMM is killed: nothing runs on the way out.
+		std::mem::forget(block);
+
+		let reopened = Overlay::open(&disk, true).expect("reopen");
+		let mut got = [0u8; 4];
+		reopened.read_at(&mut got, cluster).expect("read");
+		assert_eq!(&got, b"kept");
 	}
 
 	#[test]
