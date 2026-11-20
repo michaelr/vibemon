@@ -529,7 +529,11 @@ impl Drop for NetLease {
 		// shutdown, or once the manager itself is gone). Their VMMs keep running
 		// and restart recovery re-reserves the lease; deleting the TAP here made
 		// every VMM fail its next virtio-net read (EBADFD) and exit.
-		if self.manager.upgrade().is_none_or(|manager| manager.stopping.load(Ordering::Acquire)) {
+		if self
+			.manager
+			.upgrade()
+			.is_none_or(|manager| manager.stopping.load(Ordering::Acquire))
+		{
 			return;
 		}
 		teardown(&self.manager, &lease);
@@ -555,7 +559,8 @@ mod tests {
 
 	#[test]
 	fn guest_config_matches_lease_or_slirp() {
-		let manager = Arc::new(NetManager { backend: Backend::User });
+		let manager =
+			Arc::new(NetManager { backend: Backend::User, stopping: AtomicBool::new(false) });
 		let user = manager.lease(None, false);
 		assert_eq!(user.guest_config().ip, "10.0.2.15");
 		assert_eq!(user.vm_net(), VmNet::User);
