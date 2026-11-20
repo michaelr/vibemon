@@ -716,6 +716,79 @@ async fn filesystem_pauses_resume_without_the_template_build() {
 	client.kill_sandbox(&id).await.expect("kill");
 }
 
+/// A VMM that dies without the node asking (SIGKILL here; a host reboot
+/// leaves the same disk) leaves a disk-only pause: the sandbox stays,
+/// paused, and a resume cold-boots it with the files it had on disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_vmm_leaves_a_sandbox_that_cold_boots_from_its_disk() {
+	if !e2e_enabled() {
+		return;
+	}
+	let harness = harness(4, None).await;
+	let (client, manager) = (&harness.client, &harness.manager);
+	let id = "ie2elostvmmsandbox001".to_owned();
+	let now = vmon_node::sandbox::now_ms();
+	let init = GuestInit {
+		default_user: Some("root".into()),
+		sandbox_id: id.clone(),
+		template_id: "tple2e".into(),
+		..GuestInit::default()
+	};
+	client
+		.create_sandbox(&CreateSandbox {
+			sandbox_id:       id.clone(),
+			team_id:          "team".into(),
+			template_id:      "tple2e".into(),
+			build_id:         harness.build_id.clone(),
+			artifact_sources: Vec::new(),
+			vcpus:            1,
+			memory_mb:        256,
+			disk_mb:          512,
+			end_at_ms:        now + 300_000,
+			init:             init.clone(),
+			network:          NetworkPolicy::default(),
+			volume_mounts:    Vec::new(),
+			s3_mounts:        Vec::new(),
+			cold_boot:        false,
+			gpus:             0,
+		})
+		.await
+		.expect("create sandbox");
+	let vm = manager.live_vm(&id).unwrap();
+	vm.agent()
+		.fs_write("/root/on-disk", 0o644, b"kept")
+		.await
+		.unwrap();
+	vm.agent().fs_sync().await.unwrap();
+	let pid = libc::pid_t::try_from(vm.pid()).unwrap();
+	// SAFETY: kill(2) on the VMM this test launched.
+	unsafe { libc::kill(pid, libc::SIGKILL) };
+	let deadline = Instant::now() + Duration::from_secs(30);
+	while client.get_sandbox(&id).await.map(|info| info.state).ok() != Some(SandboxState::Paused) {
+		assert!(Instant::now() < deadline, "the sandbox was not kept paused");
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+	client
+		.resume_sandbox(&id, &ResumeSandbox {
+			end_at_ms: now + 300_000,
+			init,
+			network: NetworkPolicy::default(),
+			volume_mounts: Vec::new(),
+			s3_mounts: Vec::new(),
+			cold_boot: false,
+			remote: None,
+			meta: None,
+			artifact_sources: Vec::new(),
+			gpus: 0,
+		})
+		.await
+		.expect("cold resume after the VMM was lost");
+	assert_eq!(health_via_tunnel(client, &id).await, 204);
+	let vm = manager.live_vm(&id).unwrap();
+	assert_eq!(vm.agent().fs_read("/root/on-disk").await.unwrap(), b"kept");
+	client.kill_sandbox(&id).await.expect("kill");
+}
+
 /// Regression: a snapshot build keeps its source template's start and ready
 /// commands, so a cold boot from it (here forced by a node-local volume)
 /// starts the template's service like a cold boot of the template.

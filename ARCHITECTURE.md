@@ -924,12 +924,20 @@ under the 104-byte macOS `sun_path` limit.
   guest RAM takes minutes on a contended disk) and ends with the VMM's reply
   or exit.
 - Restart recovery: on start the node scans `sandboxes/`, reconnects to live
-  VMM sockets, kills orphans whose VMM is gone, and reports its sandbox set to
-  the driver reconciler via `GET /node/v1/sandboxes`. VMMs run in their own
-  process group and survive `Node::shutdown` / a node restart by design.
-- A VMM that exits on its own (guest poweroff, hard deadline, crash) is
-  cleaned up by the node (TAP, egress, disks, paused state) and dropped from
-  `GET /sandboxes`; the reconciler then marks it killed.
+  VMM sockets, and reports its sandbox set to the driver reconciler via `GET
+  /node/v1/sandboxes`. VMMs run in their own process group and survive
+  `Node::shutdown` / a node restart by design. A running sandbox whose VMM it
+  cannot adopt (host reboot, crash) keeps its disk: the overlay moves to
+  `paused/<id>/rootfs.img` with `boot-init.json` and the commit marker but no
+  `snapshot/` (the state a `memory: false` pause leaves, not uploaded to the
+  object store), `meta.json` becomes `paused`, and the sandbox is listed
+  paused. A resume then cold-boots it from the crash-consistent disk (ext4
+  journal recovery in the guest). Only a sandbox whose disk is missing ends.
+- A VMM that exits on its own is handled by its status reason. Without one
+  (crash, SIGKILL) or `killed`, the node keeps the sandbox as the disk-only
+  pause above; after a guest poweroff (`shutdown`), `quit` or the hard
+  deadline (`timeout`) it cleans up (TAP, egress, disks, paused state) and
+  drops it from `GET /sandboxes`; the reconciler then marks it killed.
 - Killed sandboxes keep `console.log` + `metrics.jsonl` (served by the
   metrics/logs routes) for 7 days, then their directory is deleted.
   A create writes `meta.json` without fsync (only a node process restart
@@ -1451,9 +1459,12 @@ per sandbox after a failure), the
 **reconciler** (every 10 s, in its own task so a pass stalled on the store never
 delays the reaper; a sandbox whose repair fails is logged and retried next
 pass: compare node `GET /sandboxes` with KV routes; routes
-of `Dead` nodes, and of `Left` nodes that have not rejoined within 60 s — a
+of `Dead` nodes that have not rejoined within 10 min (a rebooting host keeps
+its sandboxes' disks), and of `Left` nodes that have not rejoined within 60 s — a
 gracefully restarted node keeps its VMMs and adopts them — → store `killed` +
-events; an unlocked running route older than 2 min whose VM its alive node
+events; a running route whose alive node lists the sandbox paused (its VMM was
+lost and the node kept the disk) → row `paused` + event, route removed, so the
+next connect/resume/ingress cold-boots it on that node; an unlocked running route older than 2 min whose VM its alive node
 does not list counts as lost too (younger ones may still be booting even if
 their create lock lapsed); running rows without a route, unlocked and
 started over 2 min ago, are marked killed; VMMs a node reports without a route on that node are killed, except
