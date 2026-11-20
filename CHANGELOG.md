@@ -6,6 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Fixed
 
+- A sandbox can live longer than 24 h when its team's `max_length_hours` allows it. Before, the node armed the VMM's own hard deadline at most 24 h out, so the VM exited at 24 h even with a later `endAt` (racing the driver's on_timeout pause or kill at exactly a day). The node now re-arms the VMM deadline every 12 h (and at start, which also fixes the deadline of an adopted VMM after a node restart), always at `endAt` + 60 s capped at 24 h; `set_timeout`/connect past 24 h and shortening work as before
 - A sandbox running on a node without its template build (resumed off its holder from the object store, or adopted in a handover) no longer loses its paused state: every pause now carries the build's kernel `init=` as `paused/<id>/boot-init.json`. Before, its next filesystem-only, GPU, or `memory: false` resume answered 404 and the driver marked the sandbox killed, and its pauses stopped uploading to the object store
 - Snapshot templates (`POST /sandboxes/{id}/snapshots`, fork) keep the source template's start and ready commands and agent digest. Before, cold boots from a snapshot and the memory snapshot regenerated for filesystem snapshots or other CPU baselines skipped the template's service, `fromTemplate` builds on a snapshot inherited no start command, and every such build refreshed the guest agent
 

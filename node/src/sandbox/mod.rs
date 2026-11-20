@@ -89,12 +89,45 @@ fn validate_id(id: &str) -> Result<(), ApiError> {
 	Ok(())
 }
 
+/// The VMM refuses deadlines beyond this many seconds (`--timeout-secs`,
+/// `extend`); [`keep_deadline`] re-arms it for sandboxes that live longer.
+const VMM_MAX_DEADLINE_SECS: u64 = 86_400;
+
+/// How often a running sandbox's VMM deadline is re-armed. Half the VMM
+/// maximum: every re-arm leaves at least 12 h of deadline, so a missed or
+/// failed re-arm is retried long before the VMM could exit.
+const REARM_INTERVAL: Duration = Duration::from_secs(VMM_MAX_DEADLINE_SECS / 2);
+
 /// Seconds for the VMM `--timeout-secs`/`extend` so it fires at `end_at +
-/// slack`.
+/// slack`, at most [`VMM_MAX_DEADLINE_SECS`]; a later `end_at` is reached by
+/// re-arming ([`keep_deadline`]).
 fn deadline_secs(end_at_ms: u64, now_ms: u64) -> u64 {
 	let target =
 		end_at_ms.saturating_add(u64::try_from(DEADLINE_SLACK.as_millis()).unwrap_or(u64::MAX));
-	(target.saturating_sub(now_ms) / 1000).clamp(DEADLINE_SLACK.as_secs(), 86_400)
+	(target.saturating_sub(now_ms) / 1000).clamp(DEADLINE_SLACK.as_secs(), VMM_MAX_DEADLINE_SECS)
+}
+
+/// Keeps a VMM's hard deadline at `end_at + slack` beyond its 24 h cap: re-arms
+/// it now (an adopted VMM carries the deadline of an earlier node process) and
+/// then every `interval`, reading the current `end_at` each time so
+/// `set_deadline` changes are honoured. Never returns.
+async fn keep_deadline<E, Fut>(
+	interval: Duration,
+	end_at_ms: impl Fn() -> u64,
+	now: impl Fn() -> u64,
+	extend: E,
+) where
+	E: Fn(u64) -> Fut,
+	Fut: Future<Output = anyhow::Result<i64>>,
+{
+	let mut ticker = tokio::time::interval(interval);
+	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+	loop {
+		ticker.tick().await;
+		if let Err(error) = extend(deadline_secs(end_at_ms(), now())).await {
+			tracing::warn!(error = format!("{error:#}"), "re-arming the VMM deadline failed");
+		}
+	}
 }
 
 /// Static inputs of the manager.
@@ -969,7 +1002,19 @@ impl SandboxManager {
 			tokio::spawn(async move { manager.on_vm_exit(&id, generation, exit.reason).await });
 		})
 		.abort_handle();
-		vec![scraper, watcher]
+		let controlled = vm.clone();
+		let deadline_entry = Arc::clone(entry);
+		let rearm = tokio::spawn(keep_deadline(
+			REARM_INTERVAL,
+			move || deadline_entry.state.lock().meta.end_at_ms,
+			now_ms,
+			move |secs| {
+				let vm = controlled.clone();
+				async move { vm.control().extend(secs).await }
+			},
+		))
+		.abort_handle();
+		vec![scraper, watcher, rearm]
 	}
 
 	/// The VMM of a running sandbox exited without the node asking (guest
@@ -2324,6 +2369,101 @@ mod tests {
 		assert_eq!(deadline_secs(now - 5_000, now), 60);
 		// Beyond the VMM's 24 h cap.
 		assert_eq!(deadline_secs(now + 3 * 86_400_000, now), 86_400);
+		// Exactly a day out: endAt + slack is over the cap too.
+		assert_eq!(deadline_secs(now + 86_400_000, now), 86_400);
+	}
+
+	/// Drives [`keep_deadline`] under paused time against a fake VMM that
+	/// tracks its own deadline; returns `(armed deadline in virtual ms, calls)`.
+	type Armed = Arc<Mutex<(u64, Vec<u64>)>>;
+
+	fn spawn_keeper(
+		end_at: Arc<std::sync::atomic::AtomicU64>,
+		armed: &Armed,
+		start: tokio::time::Instant,
+	) -> JoinHandle<()> {
+		let clock = move || 1_000_000 + u64::try_from(start.elapsed().as_millis()).unwrap();
+		let armed = Arc::clone(armed);
+		let extend_clock = clock;
+		tokio::spawn(keep_deadline(
+			REARM_INTERVAL,
+			move || end_at.load(Ordering::Relaxed),
+			clock,
+			move |secs| {
+				let armed = Arc::clone(&armed);
+				async move {
+					let mut armed = armed.lock();
+					armed.0 = extend_clock() + secs * 1000;
+					armed.1.push(secs);
+					Ok(0)
+				}
+			},
+		))
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn long_end_at_keeps_the_vmm_armed_past_a_day() {
+		let start = tokio::time::Instant::now();
+		let now = 1_000_000;
+		let end_at = Arc::new(std::sync::atomic::AtomicU64::new(now + 3 * 86_400_000));
+		// Booted with the capped deadline.
+		let armed: Armed = Arc::new(Mutex::new((now + 86_400_000, Vec::new())));
+		let keeper = spawn_keeper(Arc::clone(&end_at), &armed, start);
+		let clock = |t: tokio::time::Instant| {
+			now + u64::try_from(t.duration_since(start).as_millis()).unwrap()
+		};
+		// Sample every hour for 3 days: the VMM deadline is never reached
+		// before endAt (the driver's on_timeout owns that moment).
+		for _ in 0..(3 * 24) {
+			tokio::time::sleep(Duration::from_hours(1)).await;
+			let deadline = armed.lock().0;
+			let t = clock(tokio::time::Instant::now());
+			if t < now + 3 * 86_400_000 {
+				assert!(deadline > t, "VMM would have exited at {t}, deadline {deadline}");
+			}
+		}
+		let (deadline, calls) = {
+			let armed = armed.lock();
+			(armed.0, armed.1.clone())
+		};
+		assert!(calls.len() >= 6, "{calls:?}");
+		assert!(calls.iter().all(|&secs| secs <= VMM_MAX_DEADLINE_SECS));
+		// The last re-arm landed within a day of endAt + slack.
+		assert!(deadline >= now + 3 * 86_400_000 + 60_000, "{deadline}");
+		keeper.abort();
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn shortening_end_at_rearms_earlier() {
+		let start = tokio::time::Instant::now();
+		let now = 1_000_000;
+		let end_at = Arc::new(std::sync::atomic::AtomicU64::new(now + 3 * 86_400_000));
+		let armed: Armed = Arc::new(Mutex::new((now + 86_400_000, Vec::new())));
+		let keeper = spawn_keeper(Arc::clone(&end_at), &armed, start);
+		tokio::time::sleep(Duration::from_hours(1)).await;
+		// endAt pulled in to 13 h from the start: the 12 h re-arm shortens the
+		// deadline to the 1 h (+ slack) that is left.
+		end_at.store(now + 13 * 3_600_000, Ordering::Relaxed);
+		tokio::time::sleep(REARM_INTERVAL).await;
+		let armed = armed.lock();
+		assert_eq!(
+			*armed.1.last().unwrap(),
+			3_600 + DEADLINE_SLACK.as_secs(),
+			"the re-arm follows the shortened endAt"
+		);
+		keeper.abort();
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn short_end_at_is_armed_once_at_start_and_unchanged() {
+		let start = tokio::time::Instant::now();
+		let now = 1_000_000;
+		let end_at = Arc::new(std::sync::atomic::AtomicU64::new(now + 600_000));
+		let armed: Armed = Arc::new(Mutex::new((0, Vec::new())));
+		let keeper = spawn_keeper(end_at, &armed, start);
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		assert_eq!(armed.lock().1, vec![660]);
+		keeper.abort();
 	}
 
 	#[test]
