@@ -266,14 +266,16 @@ impl Vcpu {
 
 	/// The host time HVF's vtimer offset is relative to: the guest reads
 	/// `CNTVCT_EL0 = mach_absolute_time() - vtimer_offset` (`hv_vcpu.h`).
-	/// Not the host's own `CNTVCT_EL0`: on macOS that one keeps counting while the
-	/// host sleeps and `mach_absolute_time` does not, so offsets derived from it
-	/// stepped every fork's guest counter back by the host sleep since capture.
+	/// Not the host's own `CNTVCT_EL0`: on macOS that one keeps counting while
+	/// the host sleeps and `mach_absolute_time` does not, so offsets derived
+	/// from it stepped every fork's guest counter back by the host sleep since
+	/// capture.
 	fn host_vtimer_base() -> u64 {
 		unsafe extern "C" {
 			fn mach_absolute_time() -> u64;
 		}
-		// SAFETY: libSystem's mach_absolute_time takes no arguments and cannot fail.
+		// SAFETY: libSystem's mach_absolute_time takes no arguments and cannot
+		// fail.
 		unsafe { mach_absolute_time() }
 	}
 

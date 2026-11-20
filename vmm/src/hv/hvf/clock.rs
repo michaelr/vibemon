@@ -1,8 +1,8 @@
 //! The guest virtual counter (`CNTVCT_EL0`) shared by every HVF vCPU of a VM.
 //!
 //! HVF derives each vCPU's `CNTVCT_EL0` as the host's `mach_absolute_time()`
-//! minus that vCPU's vtimer offset, so the guest counter keeps running while the
-//! VM is paused, and across the gap between a snapshot and its restore. The
+//! minus that vCPU's vtimer offset, so the guest counter keeps running while
+//! the VM is paused, and across the gap between a snapshot and its restore. The
 //! guest instead needs one counter, identical on every vCPU, that stops while
 //! the VM is paused and continues from the captured value after a restore:
 //! paused or snapshotted time is not guest time (the guest's wall clock is
@@ -22,7 +22,8 @@ use parking_lot::Mutex;
 ///
 /// Counter values and offsets are in `mach_absolute_time` ticks (the timebase
 /// of HVF's vtimer offset, which stops while the host sleeps) and use wrapping
-/// arithmetic, matching the architectural modulo-2^64 `CNTVCT = CNTPCT - CNTVOFF`.
+/// arithmetic, matching the architectural modulo-2^64 `CNTVCT = CNTPCT -
+/// CNTVOFF`.
 pub struct GuestClock {
 	state: Mutex<ClockState>,
 }
