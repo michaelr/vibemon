@@ -50,8 +50,9 @@ const LEFT_NODE_GRACE: Duration = Duration::from_mins(1);
 const REJOIN_GRACE: Duration = Duration::from_mins(2);
 /// How long routes on a node gossip declared `Dead` (crashed, rebooting,
 /// unreachable) survive. A node that comes back keeps the disks of its
-/// sandboxes and reports them paused ([`settle_parked`]); only a node that
-/// stays away this long (gossip forgets it after an hour) loses them.
+/// sandboxes and reports them paused ([`settle_parked`]); once it stays away
+/// this long (gossip forgets it after an hour) its sandboxes are marked paused
+/// on it, resumable when it returns (see [`reconcile`]).
 const DEAD_NODE_GRACE: Duration = Duration::from_mins(10);
 
 /// When this leader first saw each node in gossip state `Left` or `Dead`, and
@@ -84,6 +85,13 @@ impl Departures {
 			.left_since
 			.get(&node)
 			.map_or(Duration::ZERO, |since| now - *since)
+	}
+
+	/// A leader past its rejoin grace (tests that need nodes to count as lost).
+	#[cfg(test)]
+	pub(super) fn settled() -> Self {
+		let now = Instant::now();
+		Self { leading_since: now.checked_sub(REJOIN_GRACE), ..Self::default() }
 	}
 
 	/// Whether this leader is still within [`REJOIN_GRACE`] of its first pass.
@@ -264,25 +272,46 @@ pub async fn reconcile(state: &AppState, departures: &mut Departures) -> ApiResu
 				// as a disk-only pause: say so, the next resume cold-boots it.
 				return settle_parked(state, id).await;
 			}
-			let gone = match members.get(&route.node_id) {
+			let member = members
+				.get(&route.node_id)
+				.map(|(member_state, _)| *member_state);
+			let node_gone = node_lost(
+				member,
+				departures.left_for(route.node_id, now_instant),
+				departures.settling(now_instant),
+			);
+			if node_gone && route.state != RouteState::Killing {
+				// The node, not the VM, is lost: its disk is probably still there
+				// (a reboot). Keep the sandbox paused on that node, as the node
+				// does for a lost VMM; if the node lists it when it returns, a
+				// resume cold-boots it there, and a VM it still runs is paused
+				// again.
+				tracing::warn!(sandbox = %id, node = %route.node_id, "sandbox's node lost; marking paused on it");
+				if let Some(row) = state.store.sandbox(id).await? {
+					let paused = super::EventSubject::from_row(&row).event(event_types::PAUSED, None);
+					state
+						.store
+						.mark_sandbox_paused(id, Utc::now(), &paused)
+						.await?;
+				}
+				remove_route(kv, id, &route.team_id).await?;
+				return Ok(());
+			}
+			let gone = match member {
 				// An unlocked `killing` route is a kill whose driver died (kills no
 				// longer write that state): finish it.
-				Some((MemberState::Alive, _)) if route.state == RouteState::Killing => true,
-				Some((MemberState::Alive, _)) => {
+				Some(MemberState::Alive) if route.state == RouteState::Killing => true,
+				Some(MemberState::Alive) => {
 					route.state == RouteState::Running
 						&& now.saturating_sub(route.started_at_ms) >= ORPHAN_GRACE_MS
 						&& inventories
 							.get(&route.node_id)
 							.is_some_and(|listed| !listed.iter().any(|info| info.sandbox_id == *id))
 				},
-				other => node_lost(
-					other.map(|(member_state, _)| *member_state),
-					departures.left_for(route.node_id, now_instant),
-					departures.settling(now_instant),
-				),
+				_ => node_gone,
 			};
 			if gone {
-				tracing::warn!(sandbox = %id, node = %route.node_id, "sandbox lost with its node or VM; marking killed");
+				tracing::warn!(sandbox = %id, node = %route.node_id, "sandbox lost with its VM; marking killed");
 				remove_route(kv, id, &route.team_id).await?;
 				mark_orphan_killed(state, id).await?;
 				return Ok(());
