@@ -314,6 +314,18 @@ fn chown_path(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
 	std::os::unix::fs::chown(path, Some(uid), Some(gid))
 }
 
+/// Hands a directory to the dropped VMM: its uid and gid, plus setgid so what
+/// the node (root) creates in it later also gets the VMM's group, such as the
+/// RAM base or a snapshot template's rootfs copy moved into `builds/`. The VMM
+/// keeps no supplementary groups, so it reads those through its own gid; the
+/// node's umask must leave them group-readable.
+#[cfg(target_os = "linux")]
+fn hand_dir(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+	chown_path(path, uid, gid)?;
+	let mode = fs::metadata(path)?.permissions().mode();
+	fs::set_permissions(path, fs::Permissions::from_mode(mode | libc::S_ISGID))
+}
+
 impl VmRuntime {
 	/// Creates the runtime; the run dir is created 0700.
 	pub fn new(config: VmRuntimeConfig) -> anyhow::Result<Self> {
@@ -370,13 +382,13 @@ impl VmRuntime {
 				// It creates the private overlay (and a remote disk's cache) beside it.
 				Some(Disk::Overlay { path, .. } | Disk::Remote(RemoteDisk { overlay: path, .. })) => {
 					if let Some(parent) = path.parent() {
-						chown_path(parent, uid, gid)?;
+						hand_dir(parent, uid, gid)?;
 					}
 				},
 				Some(Disk::Direct { read_only: true, .. }) | None => {},
 			}
 			if let Some(root) = &spec.snapshot_root {
-				chown_path(root, uid, gid)?;
+				hand_dir(root, uid, gid)?;
 				// The node creates directories in it as root, such as the RAM
 				// base a pause is written as a delta against. The VMM reads
 				// them, and a pause moves them next to the paused snapshot that
@@ -385,7 +397,7 @@ impl VmRuntime {
 				for entry in fs::read_dir(root)? {
 					let entry = entry?;
 					if entry.file_type()?.is_dir() {
-						chown_path(&entry.path(), uid, gid)?;
+						hand_dir(&entry.path(), uid, gid)?;
 					}
 				}
 			}
