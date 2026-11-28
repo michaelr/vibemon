@@ -258,4 +258,4 @@ Deleting soft-deletes the template: its aliases and tags are freed at once, its 
 
 ## Upgrades and the snapshot format
 
-Memory snapshots carry a format version, currently 4. A VMM rejects snapshots of an older version with `recapture required`. When a release bumps the version, it is listed under Breaking Changes in [`CHANGELOG.md`](https://github.com/stencil-hq/vibemon/blob/main/CHANGELOG.md), and every template must be rebuilt: rerun `just templates` and your own builds.
+Memory snapshots carry a format version, currently 5. A VMM rejects snapshots of an older version with `recapture required`. When a release bumps the version, it is listed under Breaking Changes in [`CHANGELOG.md`](https://github.com/stencil-hq/vibemon/blob/main/CHANGELOG.md), and every template must be rebuilt: rerun `just templates` and your own builds.

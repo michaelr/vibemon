@@ -36,6 +36,11 @@ All notable changes to this project are recorded here.
 - On AMD, pause, snapshot, fork, and migration succeed while the guest has AMD-V enabled but no nested VM running (for example a guest kernel that enables it at boot): `VM_HSAVE_PA` is saved with the vCPU state. A running nested VM, and VMXON on Intel, are still refused. The VMM integration tests boot their guests with `kvm.enable_virt_at_load=0`, so they pass when run inside a sandbox
 - Snapshots save and restore `IA32_FEATURE_CONTROL`, so VMs start in sandboxes forked from a template snapshot on Intel hosts. Before, the guest kernel crashed (`kvm_spurious_fault`) at the first vCPU; rebuild x86_64 templates captured by earlier releases before using `/dev/kvm` in them (on AMD such sandboxes stopped)
 - Dashboard: empty states in flush cards keep their bottom padding
+- macOS: sandboxes created, resumed, or forked from a snapshot after the host slept since its capture keep a continuous guest clock. The VMM derived HVF vtimer offsets from the host's `CNTVCT_EL0`, which keeps counting while macOS sleeps, but HVF computes the guest counter from `mach_absolute_time()`, which does not; each such restore stepped the guest counter back by the host's sleep in between. Guest processes running since before the capture, envd among them, then saw their timers fire early: envd killed every command whose timeout was shorter than the leftover gap at once (`signal: killed`, exit -1, no output)
+
+### Breaking Changes
+
+- Snapshot format version is 5: HVF snapshots taken before the guest clock fix above recorded their guest counter ahead by the host's sleep since boot, and restoring them with the fix would jump guest time forward by that much. v4 snapshots (templates, snapshot templates, and paused sandboxes) are rejected with recapture required, so existing templates must be rebuilt
 
 ## 0.4.1
 
