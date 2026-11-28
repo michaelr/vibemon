@@ -20,7 +20,7 @@ use vmon_node::api::{PauseSandbox, RouteState, SandboxInfo, SandboxState as Node
 
 use super::{
 	KillReason, now_ms, parse_node,
-	routes::{get_route_consistent, is_locked, list_routes, remove_route},
+	routes::{SandboxLock, get_route_consistent, is_locked, list_routes, remove_route},
 };
 use crate::{
 	error::ApiResult,
@@ -41,18 +41,21 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const ORPHAN_GRACE_MS: u64 = 120_000;
 /// How long routes on a node that left gossip gracefully survive: `vmon
 /// serve` shutdown leaves the VMMs running for the restarted node to adopt
-/// (ARCHITECTURE.md §8.2), so a restart must not kill its sandboxes. `Dead`
-/// (crashed or unreachable) nodes lose their routes immediately once the
-/// leader has settled ([`REJOIN_GRACE`]).
+/// (ARCHITECTURE.md §8.2), so a restart must not kill its sandboxes.
 const LEFT_NODE_GRACE: Duration = Duration::from_mins(1);
 /// How long a new leader waits before counting a node it doesn't know, or
 /// sees `Dead`, as lost. A restarted driver starts with an empty gossip view:
 /// the other nodes rejoin within seconds, and until then their routes would
 /// look lost and their running VMs, removed from the routes, orphaned.
 const REJOIN_GRACE: Duration = Duration::from_mins(2);
+/// How long routes on a node gossip declared `Dead` (crashed, rebooting,
+/// unreachable) survive. A node that comes back keeps the disks of its
+/// sandboxes and reports them paused ([`settle_parked`]); only a node that
+/// stays away this long (gossip forgets it after an hour) loses them.
+const DEAD_NODE_GRACE: Duration = Duration::from_mins(10);
 
-/// When this leader first saw each node in gossip state `Left`, and when its
-/// first pass ran.
+/// When this leader first saw each node in gossip state `Left` or `Dead`, and
+/// when its first pass ran.
 #[derive(Debug, Default)]
 pub struct Departures {
 	left_since:    HashMap<NodeId, Instant>,
@@ -60,12 +63,13 @@ pub struct Departures {
 }
 
 impl Departures {
-	/// Records `Left` nodes (first sighting wins) and forgets the others.
+	/// Records `Left` and `Dead` nodes (first sighting wins) and forgets the
+	/// others.
 	fn observe(&mut self, states: impl IntoIterator<Item = (NodeId, MemberState)>, now: Instant) {
 		self.leading_since.get_or_insert(now);
 		let left: HashSet<NodeId> = states
 			.into_iter()
-			.filter(|(_, state)| *state == MemberState::Left)
+			.filter(|(_, state)| matches!(state, MemberState::Left | MemberState::Dead))
 			.map(|(id, _)| id)
 			.collect();
 		self.left_since.retain(|id, _| left.contains(id));
@@ -74,7 +78,7 @@ impl Departures {
 		}
 	}
 
-	/// How long `node` has been seen `Left` (zero when it is not).
+	/// How long `node` has been seen `Left` or `Dead` (zero when it is not).
 	fn left_for(&self, node: NodeId, now: Instant) -> Duration {
 		self
 			.left_since
@@ -93,7 +97,8 @@ impl Departures {
 /// Whether routes on a node that is not `Alive` count as lost.
 fn node_lost(state: Option<MemberState>, left_for: Duration, settling: bool) -> bool {
 	match state {
-		None | Some(MemberState::Dead) => !settling,
+		None => !settling,
+		Some(MemberState::Dead) => !settling && left_for >= DEAD_NODE_GRACE,
 		Some(MemberState::Left) => left_for >= LEFT_NODE_GRACE,
 		Some(MemberState::Alive | MemberState::Suspect) => false,
 	}
@@ -248,6 +253,17 @@ pub async fn reconcile(state: &AppState, departures: &mut Departures) -> ApiResu
 				// A migration whose driver died: settle it where the state is.
 				return super::migrate::recover_migration(state, id).await;
 			}
+			if route.state == RouteState::Running
+				&& matches!(members.get(&route.node_id), Some((MemberState::Alive, _)))
+				&& inventories.get(&route.node_id).is_some_and(|listed| {
+					listed
+						.iter()
+						.any(|info| info.sandbox_id == *id && info.state == NodeSandboxState::Paused)
+				}) {
+				// Its VMM vanished (host reboot, crash) and the node kept the disk
+				// as a disk-only pause: say so, the next resume cold-boots it.
+				return settle_parked(state, id).await;
+			}
 			let gone = match members.get(&route.node_id) {
 				// An unlocked `killing` route is a kill whose driver died (kills no
 				// longer write that state): finish it.
@@ -314,6 +330,48 @@ pub async fn reconcile(state: &AppState, departures: &mut Departures) -> ApiResu
 		}
 	}
 	Ok(())
+}
+
+/// Settles a `running` route whose node reports the sandbox paused: its VMM
+/// was lost and the node kept the disk ([`vmon_node::sandbox`] `park_lost`).
+/// The row becomes paused and the route goes, exactly as after an API pause
+/// without memory; a resume then cold-boots it on that node. Skipped while
+/// another operation holds the sandbox or when the node no longer says so.
+async fn settle_parked(state: &AppState, id: &str) -> ApiResult<()> {
+	let Ok(lock) = SandboxLock::acquire(state, id, Duration::ZERO).await else {
+		return Ok(());
+	};
+	let result = async {
+		let kv = &state.cluster.kv;
+		let Some(route) = get_route_consistent(kv, id)
+			.await?
+			.filter(|route| route.state == RouteState::Running)
+		else {
+			return Ok(());
+		};
+		let Ok(client) = state.node(route.node_id) else {
+			return Ok(());
+		};
+		if !client
+			.get_sandbox(id)
+			.await
+			.is_ok_and(|info| info.state == NodeSandboxState::Paused)
+		{
+			return Ok(());
+		}
+		tracing::warn!(sandbox = %id, node = %route.node_id, "sandbox VM lost but its disk kept; marking paused");
+		if let Some(row) = state.store.sandbox(id).await? {
+			let paused = super::EventSubject::from_row(&row).event(event_types::PAUSED, None);
+			state
+				.store
+				.mark_sandbox_paused(id, Utc::now(), &paused)
+				.await?;
+		}
+		remove_route(kv, id, &route.team_id).await
+	}
+	.await;
+	lock.release().await;
+	result
 }
 
 /// Kills (or re-pauses) a VM a node lists that nothing legitimizes.
@@ -430,7 +488,7 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn left_nodes_keep_routes_through_a_restart_but_dead_nodes_do_not() {
+	fn left_and_dead_nodes_keep_routes_through_a_restart_until_their_grace() {
 		let (a, b) = (NodeId(1), NodeId(2));
 		let t0 = Instant::now();
 		let mut departures = Departures::default();
@@ -439,7 +497,15 @@ mod tests {
 		departures.observe([(a, MemberState::Left), (b, MemberState::Dead)], soon);
 		assert_eq!(departures.left_for(a, soon), Duration::from_secs(5), "first sighting wins");
 		assert!(!node_lost(Some(MemberState::Left), departures.left_for(a, soon), false));
-		assert!(node_lost(Some(MemberState::Dead), departures.left_for(b, soon), false));
+		assert!(
+			!node_lost(Some(MemberState::Dead), departures.left_for(b, soon), false),
+			"a rebooting host gets time to come back"
+		);
+		assert!(node_lost(
+			Some(MemberState::Dead),
+			departures.left_for(b, t0 + DEAD_NODE_GRACE),
+			false
+		));
 		assert!(node_lost(None, Duration::ZERO, false), "unknown node");
 		assert!(!node_lost(Some(MemberState::Suspect), Duration::ZERO, false));
 
@@ -483,6 +549,6 @@ mod tests {
 		let settled = t0 + REJOIN_GRACE;
 		assert!(!departures.settling(settled));
 		assert!(node_lost(None, Duration::ZERO, departures.settling(settled)), "never rejoined");
-		assert!(node_lost(Some(MemberState::Dead), Duration::ZERO, departures.settling(settled)));
+		assert!(node_lost(Some(MemberState::Dead), DEAD_NODE_GRACE, departures.settling(settled)));
 	}
 }

@@ -97,6 +97,12 @@ const VMM_MAX_DEADLINE_SECS: u64 = 86_400;
 /// maximum: every re-arm leaves at least 12 h of deadline, so a missed or
 /// failed re-arm is retried long before the VMM could exit.
 const REARM_INTERVAL: Duration = Duration::from_secs(VMM_MAX_DEADLINE_SECS / 2);
+/// Whether a VMM exit with this `status.json` reason is a loss the sandbox
+/// should survive: the VMM wrote no status (crash, SIGKILL) or `killed`. A
+/// deadline (`timeout`), guest poweroff (`shutdown`) and `quit` end it.
+fn lost_vmm(reason: Option<&str>) -> bool {
+	matches!(reason, None | Some("killed"))
+}
 
 /// Seconds for the VMM `--timeout-secs`/`extend` so it fires at `end_at +
 /// slack`, at most [`VMM_MAX_DEADLINE_SECS`]; a later `end_at` is reached by
@@ -1067,8 +1073,62 @@ impl SandboxManager {
 			let _ = self.retire(id, live).await.await;
 		}
 		self.s3fs.detach(id).await;
+		let keep = lost_vmm(reason.as_deref());
 		let (manager, id) = (Arc::clone(self), id.to_owned());
-		let _ = tokio::task::spawn_blocking(move || manager.finish(&id, &entry)).await;
+		let _ = tokio::task::spawn_blocking(move || {
+			if keep && manager.park_lost(&id, &entry) {
+				return;
+			}
+			manager.finish(&id, &entry);
+		})
+		.await;
+	}
+
+	/// Keeps the sandbox of a VMM that vanished without being stopped (host
+	/// reboot, crash, SIGKILL) as a disk-only pause: its overlay moves to
+	/// `paused/<id>/rootfs.img` with a commit marker and no snapshot, which is
+	/// what a `memory: false` pause leaves, so the next resume cold-boots it
+	/// from the (crash-consistent) disk. Idempotent after a crash midway.
+	/// `false` when no disk is left (the caller ends the sandbox). Blocking
+	/// file I/O.
+	fn park_lost(&self, id: &str, entry: &Entry) -> bool {
+		let paths = &entry.paths;
+		let parked = (|| -> std::io::Result<()> {
+			let moved = fs::symlink_metadata(paths.rootfs()).is_ok();
+			if !moved && !paths.paused_rootfs().is_file() {
+				return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the disk is gone"));
+			}
+			if moved {
+				let build_id = entry.state.lock().meta.build_id.clone();
+				let boot_init = self.boot_init(paths, &build_id);
+				remove_path(&paths.paused);
+				fs::create_dir_all(&paths.paused)?;
+				if let Some(init) = &boot_init {
+					fs::write(paths.paused_boot_init(), serde_json::to_vec(init)?)?;
+				}
+				move_disk(&paths.rootfs(), &paths.paused_rootfs())?;
+			}
+			commit_paused(paths)
+		})();
+		if let Err(error) = parked {
+			tracing::warn!(sandbox = id, %error, "cannot keep the sandbox of a lost VMM; ending it");
+			return false;
+		}
+		remove_path(&paths.snapshot_root());
+		remove_path(&paths.net_policy());
+		let mut state = entry.state.lock();
+		state.meta.state = SandboxState::Paused;
+		state.meta.pid = None;
+		state.meta.tap = None;
+		state.meta.gpus.clear();
+		if let Err(error) = meta::save(paths, &state.meta) {
+			tracing::warn!(sandbox = id, %error, "saving the parked sandbox meta failed");
+		}
+		tracing::warn!(
+			sandbox = id,
+			"VMM lost; sandbox kept paused on its disk (cold boot on resume)"
+		);
+		true
 	}
 
 	/// Takes a VM out of service without waiting for host teardown: aborts its
@@ -2115,7 +2175,9 @@ impl SandboxManager {
 	}
 
 	/// Restart recovery: re-adopt live VMMs from `sandboxes/*/meta.json`,
-	/// keep paused sandboxes, and clean up sandboxes whose VMM is gone.
+	/// keep paused sandboxes, and keep the disk of a sandbox whose VMM is gone
+	/// as a disk-only pause ([`Self::park_lost`]); only one without a disk is
+	/// ended.
 	pub async fn recover(self: &Arc<Self>) {
 		let Ok(dirs) = fs::read_dir(self.config.data_dir.join("sandboxes")) else {
 			return;
@@ -2181,20 +2243,38 @@ impl SandboxManager {
 						self.sandboxes.lock().insert(id, entry);
 					},
 					Err(error) => {
-						tracing::warn!(sandbox = %id, error = format!("{error:#}"), "dropping sandbox whose VMM is gone");
+						tracing::warn!(sandbox = %id, error = format!("{error:#}"), "sandbox VMM is gone; keeping its disk");
 						if let Some(pid) = meta.pid
 							&& let Ok(pid) = libc::pid_t::try_from(pid)
 						{
 							// SAFETY: kill(2) on the recorded VMM pid; failure is
 							// harmless.
 							unsafe { libc::kill(pid, libc::SIGKILL) };
+							// The disk must not move under a VMM still writing it.
+							for _ in 0..40 {
+								// SAFETY: signal 0 only checks for existence.
+								if unsafe { libc::kill(pid, 0) } != 0 {
+									break;
+								}
+								tokio::time::sleep(Duration::from_millis(50)).await;
+							}
 						}
 						// Its guest never released them.
 						self.config.gpus.quarantine(&id, &meta.gpus);
 						if let Ok(net) = self.vms.net().adopt(meta.tap.clone()) {
 							net.release().await;
 						}
-						self.finish(&id, &entry);
+						let (manager, parked_id, parked) =
+							(Arc::clone(self), id.clone(), Arc::clone(&entry));
+						let kept =
+							tokio::task::spawn_blocking(move || manager.park_lost(&parked_id, &parked))
+								.await
+								.unwrap_or(false);
+						if kept {
+							self.sandboxes.lock().insert(id, entry);
+						} else {
+							self.finish(&id, &entry);
+						}
 					},
 				},
 			}
@@ -2383,6 +2463,15 @@ mod tests {
 		meta::save(&paths, &meta).unwrap();
 		assert!(!retired(&paths.dir, now, DAY_MS));
 		assert!(retired(&paths.dir, now + DAY_MS, DAY_MS));
+	}
+
+	#[test]
+	fn only_unannounced_vmm_exits_keep_the_sandbox() {
+		assert!(lost_vmm(None), "crash or SIGKILL: no status.json");
+		assert!(lost_vmm(Some("killed")));
+		for ended in ["timeout", "shutdown", "quit"] {
+			assert!(!lost_vmm(Some(ended)), "{ended}");
+		}
 	}
 
 	#[test]

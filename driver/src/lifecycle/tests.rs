@@ -742,6 +742,75 @@ async fn resumes_the_node_completed_despite_an_error_keep_the_sandbox() {
 	h.finish().await;
 }
 
+/// A running sandbox whose VMM vanished (host reboot, crash) is kept by its
+/// node as a disk-only pause: the node lists it paused while its route still
+/// says running. The reconciler marks it paused instead of killed, and a
+/// connect cold-boots it from the kept disk; a sandbox the node no longer has
+/// at all (disk gone) still ends killed, and an explicit kill still kills.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_whose_vmm_vanished_is_paused_on_its_disk_and_resumes_cold() {
+	let h = harness().await;
+	let kv = &h.cluster.kv;
+	let reconcile = || async {
+		super::background::reconcile(&h.state, &mut super::background::Departures::default())
+			.await
+			.unwrap();
+	};
+	let (status, created) = h.create().await;
+	assert_eq!(status, StatusCode::CREATED, "{created}");
+	let id = created["sandboxID"].as_str().unwrap().to_owned();
+
+	// The node restarted without a VMM to adopt and kept the disk.
+	h.fake.lock().sandboxes.get_mut(&id).unwrap().state = NodeState::Paused;
+	reconcile().await;
+	{
+		let fake = h.fake.lock();
+		assert!(fake.kills.is_empty(), "{:?}", fake.kills);
+		assert!(fake.sandboxes.contains_key(&id));
+	}
+	assert!(get_route(kv, &id).await.unwrap().is_none(), "no route for a paused sandbox");
+	let (_, detail, _) = h.api.call("GET", &format!("/sandboxes/{id}"), None).await;
+	assert_eq!(detail["state"], "paused");
+
+	// Connect resumes it on its node (no memory snapshot exists there).
+	let (status, body, _) = h
+		.api
+		.call("POST", &format!("/v2/sandboxes/{id}/connect"), Some(json!({"timeout": 600})))
+		.await;
+	assert_eq!(status, StatusCode::CREATED, "{body}");
+	assert_eq!(get_route(kv, &id).await.unwrap().unwrap().state, RouteState::Running);
+	assert_eq!(h.fake.lock().resumes.len(), 1);
+	let (_, detail, _) = h.api.call("GET", &format!("/sandboxes/{id}"), None).await;
+	assert_eq!(detail["state"], "running");
+	reconcile().await;
+	{
+		let fake = h.fake.lock();
+		assert!(fake.kills.is_empty(), "{:?}", fake.kills);
+	}
+
+	// The node lost the sandbox entirely (no disk): killed as orphaned.
+	let mut route = get_route(kv, &id).await.unwrap().unwrap();
+	route.started_at_ms = 0;
+	super::routes::put_route(kv, &id, &route).await.unwrap();
+	h.fake.lock().sandboxes.remove(&id);
+	reconcile().await;
+	assert!(get_route(kv, &id).await.unwrap().is_none());
+	let row = h.state.store.sandbox(&id).await.unwrap().unwrap();
+	assert_eq!(row.state(), crate::store::sandboxes::SandboxState::Killed);
+
+	// An explicit kill of a kept (paused) sandbox still deletes it.
+	let (status, created) = h.create().await;
+	assert_eq!(status, StatusCode::CREATED, "{created}");
+	let id = created["sandboxID"].as_str().unwrap().to_owned();
+	h.fake.lock().sandboxes.get_mut(&id).unwrap().state = NodeState::Paused;
+	reconcile().await;
+	h.kill(&id).await;
+	assert!(h.fake.lock().kills.contains(&id));
+	assert!(!h.fake.lock().sandboxes.contains_key(&id));
+
+	h.finish().await;
+}
+
 /// Regression (raft commits stalled by disk I/O): a create's sandbox lock
 /// lapsed while the node was still booting the VM, and the reconciler, seeing
 /// an unlocked running route whose VM the node did not list yet, removed the
