@@ -37,6 +37,7 @@ All notable changes to this project are recorded here.
 - Snapshots save and restore `IA32_FEATURE_CONTROL`, so VMs start in sandboxes forked from a template snapshot on Intel hosts. Before, the guest kernel crashed (`kvm_spurious_fault`) at the first vCPU; rebuild x86_64 templates captured by earlier releases before using `/dev/kvm` in them (on AMD such sandboxes stopped)
 - Dashboard: empty states in flush cards keep their bottom padding
 - macOS: sandboxes created, resumed, or forked from a snapshot after the host slept since its capture keep a continuous guest clock. The VMM derived HVF vtimer offsets from the host's `CNTVCT_EL0`, which keeps counting while macOS sleeps, but HVF computes the guest counter from `mach_absolute_time()`, which does not; each such restore stepped the guest counter back by the host's sleep in between. Guest processes running since before the capture, envd among them, then saw their timers fire early: envd killed every command whose timeout was shorter than the leftover gap at once (`signal: killed`, exit -1, no output)
+- Linux nodes keep the TAPs of running sandboxes when they stop. Before, the exiting node process deleted every in-use TAP as it dropped its leases, so each VMM failed its next virtio-net read (`File descriptor in bad state`) and exited, and the restarted node dropped the sandbox (`agent hello: … Connection reset by peer` or `vmm pid … is gone`) instead of adopting it
 
 ### Breaking Changes
 
