@@ -811,6 +811,124 @@ async fn a_sandbox_whose_vmm_vanished_is_paused_on_its_disk_and_resumes_cold() {
 	h.finish().await;
 }
 
+/// Regression (production 2026-11-26/27): a node that stayed down past the
+/// dead grace had its running sandboxes marked killed, and when it returned
+/// listing them as disk-only pauses the driver killed them as orphans (the
+/// node deleted the disks). A sandbox lost with its node is marked paused on
+/// it instead; the node's return legitimizes it. The route names a node that
+/// is not in gossip (the lost node); the row still names the harness node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandboxes_lost_with_their_node_are_paused_and_survive_its_return() {
+	use crate::store::sandboxes::SandboxState as Row;
+
+	let h = harness().await;
+	let kv = &h.cluster.kv;
+	let gone = NodeId(0x0000_beef);
+	let reconcile = || async {
+		super::background::reconcile(&h.state, &mut super::background::Departures::settled())
+			.await
+			.unwrap();
+	};
+	// A sandbox whose node left gossip: its route names `gone`, and the real
+	// node (its row's node) does not list it while "down".
+	let lose = || async {
+		let (status, created) = h.create().await;
+		assert_eq!(status, StatusCode::CREATED, "{created}");
+		let id = created["sandboxID"].as_str().unwrap().to_owned();
+		let mut route = get_route(kv, &id).await.unwrap().unwrap();
+		route.node_id = gone;
+		super::routes::put_route(kv, &id, &route).await.unwrap();
+		let held = h.fake.lock().sandboxes.remove(&id).unwrap();
+		reconcile().await;
+		(id, held)
+	};
+	let store = &h.state.store;
+	let row_state = |id: String| async move { store.sandbox(&id).await.unwrap().unwrap().state() };
+
+	// 1. The node never listed it again here: paused, not killed, route gone,
+	//    and a `paused` event (not `killed`).
+	let (id, mut held) = lose().await;
+	assert!(get_route(kv, &id).await.unwrap().is_none());
+	assert_eq!(row_state(id.clone()).await, Row::Paused);
+	let events = h
+		.store
+		.list_events(&h.team.id, &EventQuery {
+			sandbox_id: Some(id.clone()),
+			limit: 10,
+			order_asc: true,
+			..EventQuery::default()
+		})
+		.await
+		.unwrap();
+	let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+	assert_eq!(types, ["sandbox.lifecycle.created", "sandbox.lifecycle.paused"]);
+	reconcile().await;
+	assert_eq!(row_state(id.clone()).await, Row::Paused, "stays paused while the node is away");
+
+	// 2. The node returns with the disk kept (paused): nothing is killed and a
+	//    connect cold-boots it there.
+	held.state = NodeState::Paused;
+	h.fake.lock().sandboxes.insert(id.clone(), held.clone());
+	reconcile().await;
+	assert!(h.fake.lock().kills.is_empty(), "{:?}", h.fake.lock().kills);
+	assert_eq!(row_state(id.clone()).await, Row::Paused);
+	let (status, body, _) = h
+		.api
+		.call("POST", &format!("/v2/sandboxes/{id}/connect"), Some(json!({"timeout": 600})))
+		.await;
+	assert_eq!(status, StatusCode::CREATED, "{body}");
+	assert_eq!(h.fake.lock().resumes.len(), 1);
+	assert_eq!(row_state(id.clone()).await, Row::Running);
+	h.kill(&id).await;
+
+	// 3. The node returns with the VM still running (a partition, not a reboot):
+	//    never killed, paused again like a resume without a route.
+	let kills_before = h.fake.lock().kills.len();
+	let (id, mut held) = lose().await;
+	assert_eq!(row_state(id.clone()).await, Row::Paused);
+	held.state = NodeState::Running;
+	h.fake.lock().sandboxes.insert(id.clone(), held);
+	reconcile().await;
+	{
+		let fake = h.fake.lock();
+		assert_eq!(fake.kills.len(), kills_before, "{:?}", fake.kills);
+		assert_eq!(fake.pauses.last(), Some(&(id.clone(), true)));
+		assert_eq!(fake.sandboxes[&id].state, NodeState::Paused);
+	}
+	assert_eq!(row_state(id.clone()).await, Row::Paused);
+	assert!(get_route(kv, &id).await.unwrap().is_none());
+	h.kill(&id).await;
+
+	// 4. The node returns without the disk (lists nothing): the row is paused
+	//    until someone resumes it; the node's 404 then ends it as killed instead
+	//    of leaving it resumable forever.
+	let (id, _) = lose().await;
+	reconcile().await;
+	assert_eq!(row_state(id.clone()).await, Row::Paused);
+	let (status, ..) = h
+		.api
+		.call("POST", &format!("/v2/sandboxes/{id}/connect"), Some(json!({"timeout": 600})))
+		.await;
+	assert_eq!(status, StatusCode::NOT_FOUND);
+	assert_eq!(row_state(id.clone()).await, Row::Killed);
+
+	// A driver that just started has not seen the node rejoin yet: its sandboxes
+	// keep their routes.
+	let (status, created) = h.create().await;
+	assert_eq!(status, StatusCode::CREATED, "{created}");
+	let id = created["sandboxID"].as_str().unwrap().to_owned();
+	let mut route = get_route(kv, &id).await.unwrap().unwrap();
+	route.node_id = gone;
+	super::routes::put_route(kv, &id, &route).await.unwrap();
+	super::background::reconcile(&h.state, &mut super::background::Departures::default())
+		.await
+		.unwrap();
+	assert!(get_route(kv, &id).await.unwrap().is_some());
+	assert_eq!(row_state(id.clone()).await, Row::Running);
+
+	h.finish().await;
+}
+
 /// Regression (raft commits stalled by disk I/O): a create's sandbox lock
 /// lapsed while the node was still booting the VM, and the reconciler, seeing
 /// an unlocked running route whose VM the node did not list yet, removed the
