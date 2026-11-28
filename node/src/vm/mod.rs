@@ -377,6 +377,17 @@ impl VmRuntime {
 			}
 			if let Some(root) = &spec.snapshot_root {
 				chown_path(root, uid, gid)?;
+				// The node creates directories in it as root, such as the RAM
+				// base a pause is written as a delta against. The VMM reads
+				// them, and a pause moves them next to the paused snapshot that
+				// the next resume forks from. Their files are hard links shared
+				// with the template build and keep their owner.
+				for entry in fs::read_dir(root)? {
+					let entry = entry?;
+					if entry.file_type()?.is_dir() {
+						chown_path(&entry.path(), uid, gid)?;
+					}
+				}
 			}
 		}
 		let args = vmm_argv(
