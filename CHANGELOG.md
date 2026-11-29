@@ -29,6 +29,7 @@ All notable changes to this project are recorded here.
 ### Added
 
 - `vmon serve --guest-dns <IP>[,<IP>…]` (`VMON_GUEST_DNS`, node role) sets the DNS resolvers handed to Linux TAP guests, so a split-horizon LAN resolver can answer internal names (default `8.8.8.8,1.1.1.1`, unchanged). One to three distinct IPv4 addresses; a resolver in an always-denied private range must also be listed in `--egress-internal-allow`, which exempts it on every port. A policy with `allowOut` domains implicitly allows the configured resolvers instead of `8.8.8.8`. On user-mode networking (macOS) the flag logs a warning and is ignored
+- `POST /sandboxes` and `POST /v2/sandboxes` honor E2B's `cpuCount` and `memoryMB` to run a sandbox larger than its template or snapshot: it cold-boots the template's (or snapshot's) disk at that size instead of restoring the memory image, placement and team limits use the requested size, and pauses and resumes keep it. A size below the template's is refused with 400 (before, both fields were ignored)
 
 ### Fixed
 
