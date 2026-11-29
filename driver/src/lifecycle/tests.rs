@@ -983,7 +983,11 @@ fn sized(vcpus: u32, memory_mb: u64) -> super::CreateSpec {
 		env_vars:              BTreeMap::new(),
 		volume_mounts:         Vec::new(),
 		s3_mounts:             Vec::new(),
-		resources:             Some(super::Resources { vcpus, memory_mb }),
+		resources:             Some(super::Resources {
+			vcpus:     Some(vcpus),
+			memory_mb: Some(memory_mb),
+			grow_only: false,
+		}),
 	}
 }
 
@@ -1029,5 +1033,74 @@ async fn resized_sandboxes_cold_boot_and_keep_their_size_across_pauses() {
 		.await
 		.unwrap_err();
 	assert!(odd.message.contains("even"), "{}", odd.message);
+	h.finish().await;
+}
+
+/// `cpuCount`/`memoryMB` on the public create: a fork larger than its snapshot
+/// cold-boots the snapshot's disk at the requested size (placement, admission,
+/// route, record, and pauses use it); shrinking is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn api_resources_grow_a_fork_by_cold_booting_its_disk() {
+	let h = harness().await;
+	let Harness { store, cluster, fake, api, .. } = &h;
+
+	let (status, created, _) = api
+		.call(
+			"POST",
+			"/v2/sandboxes",
+			Some(json!({"templateID": "my-tpl", "memoryMB": 2048})),
+		)
+		.await;
+	assert_eq!(status, StatusCode::CREATED, "{created}");
+	let id = created["sandboxID"].as_str().unwrap().to_owned();
+	{
+		let req = fake.lock().creates.last().unwrap().clone();
+		assert_eq!((req.vcpus, req.memory_mb, req.cold_boot), (2, 2048, true));
+	}
+	let route = get_route(&cluster.kv, &id).await.unwrap().unwrap();
+	assert_eq!((route.vcpus, route.memory_mb), (2, 2048));
+	let row = store.sandbox(&id).await.unwrap().unwrap();
+	assert_eq!((row.vcpus, row.memory_mb), (2, 2048));
+	let (status, info, _) = api.call("GET", &format!("/sandboxes/{id}"), None).await;
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(info["memoryMB"], 2048, "{info}");
+
+	let (status, ..) = api
+		.call("POST", &format!("/sandboxes/{id}/pause"), Some(json!({})))
+		.await;
+	assert_eq!(status, StatusCode::NO_CONTENT);
+	let (status, resumed, _) = api
+		.call("POST", &format!("/v2/sandboxes/{id}/connect"), Some(json!({"timeout": 600})))
+		.await;
+	assert_eq!(status, StatusCode::CREATED, "{resumed}");
+	let route = get_route(&cluster.kv, &id).await.unwrap().unwrap();
+	assert_eq!(route.memory_mb, 2048, "the resume keeps the size");
+	h.kill(&id).await;
+
+	// The template's own size (or nothing) forks the memory snapshot.
+	let (status, same, _) = api
+		.call(
+			"POST",
+			"/v2/sandboxes",
+			Some(json!({"templateID": "my-tpl", "cpuCount": 2, "memoryMB": 512})),
+		)
+		.await;
+	assert_eq!(status, StatusCode::CREATED, "{same}");
+	assert!(!fake.lock().creates.last().unwrap().cold_boot);
+	h.kill(same["sandboxID"].as_str().unwrap()).await;
+
+	// Shrinking, team limits, and the build rules are refused.
+	for body in [
+		json!({"memoryMB": 256}),
+		json!({"cpuCount": 1, "memoryMB": 2048}),
+		json!({"cpuCount": 16}),
+		json!({"cpuCount": 3}),
+		json!({"memoryMB": 1025}),
+	] {
+		let mut request = json!({"templateID": "my-tpl"});
+		request.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+		let (status, error, _) = api.call("POST", "/v2/sandboxes", Some(request)).await;
+		assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
+	}
 	h.finish().await;
 }

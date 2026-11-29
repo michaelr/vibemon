@@ -192,6 +192,16 @@ Details and the fixes made are listed in [`e2e/README.md`](https://github.com/st
   are copy + delete (not atomic, ≤ 10 000 keys, else `EXDEV`); symlinks and
   hard links are `EPERM`.
 
+- **Per-sandbox size (`cpuCount`, `memoryMB`).** `POST /sandboxes` and
+  `POST /v2/sandboxes` honor E2B's `cpuCount` and `memoryMB` (absent fields
+  keep the template's size), but only to grow: a size other than the
+  template's cold-boots the template's disk, a snapshot template's disk
+  included, at that size. The memory image is not restored, so processes
+  that were running at snapshot time start fresh (sync the guest before
+  snapshotting). Placement and team limits use the requested size, the
+  sandbox reports it, and its pauses and resumes keep it. Below the
+  template's size in either field is refused with 400.
+
 - **GPU sandboxes (extension).** Upstream E2B has no GPUs. Here a sandbox
   gets whole NVIDIA GPUs (or vGPU VFs) passed through when
   `metadata["vmon.gpus"]` is a decimal `0`–`8` (works with stock SDKs:

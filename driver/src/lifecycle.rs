@@ -116,16 +116,21 @@ pub struct CreateSpec {
 	pub volume_mounts:         Vec<MountRequest>,
 	/// `vmonS3Mounts` (validated syntax; credentials resolved at launch).
 	pub s3_mounts:             Vec<s3mounts::S3MountRequest>,
-	/// Size override (driver-internal, e.g. CI runners; not on the E2B API).
-	/// A size other than the build's cold-boots the template disk at it.
+	/// Size override: driver-internal (CI runners) or the API's `cpuCount` /
+	/// `memoryMB`. A size other than the build's cold-boots the template
+	/// (or snapshot) disk at it; the memory image is never restored.
 	pub resources:             Option<Resources>,
 }
 
-/// vCPUs and memory of a sandbox other than its template build's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// vCPUs and memory of a sandbox other than its template build's (`None` =
+/// the build's).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Resources {
-	pub vcpus:     u32,
-	pub memory_mb: u64,
+	pub vcpus:     Option<u32>,
+	pub memory_mb: Option<u64>,
+	/// Refuse a size below the build's (API requests: a snapshot's processes
+	/// were sized to its memory, so only growing is offered).
+	pub grow_only: bool,
 }
 
 /// Result of `connect`.
@@ -224,13 +229,21 @@ pub async fn create(state: &AppState, team: &Team, spec: CreateSpec) -> ApiResul
 /// Applies a size override to `artifact` (so placement, admission, the route,
 /// and the record use it); `true` when it differs from the build's size and
 /// the sandbox must cold-boot. vCPUs follow the build rules (1 or even, ≤ 32),
-/// memory is ≥ 128 MiB.
+/// memory is ≥ 128 MiB; with `grow_only` neither may be below the build's.
 fn resize(artifact: &mut ArtifactInfo, resources: Option<Resources>) -> ApiResult<bool> {
-	let Some(Resources { vcpus, memory_mb }) = resources else {
+	let Some(Resources { vcpus, memory_mb, grow_only }) = resources else {
 		return Ok(false);
 	};
+	let vcpus = vcpus.unwrap_or(artifact.vcpus);
+	let memory_mb = memory_mb.unwrap_or(artifact.memory_mb);
 	if (vcpus, memory_mb) == (artifact.vcpus, artifact.memory_mb) {
 		return Ok(false);
+	}
+	if grow_only && (vcpus < artifact.vcpus || memory_mb < artifact.memory_mb) {
+		return Err(ApiError::bad_request(format!(
+			"cpuCount and memoryMB may only grow the template's {} vCPUs / {} MiB",
+			artifact.vcpus, artifact.memory_mb
+		)));
 	}
 	builds::names::validate_vcpus(Some(i64::from(vcpus)), u32::MAX)
 		.map_err(ApiError::bad_request)?;

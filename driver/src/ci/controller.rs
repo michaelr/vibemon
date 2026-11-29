@@ -466,8 +466,9 @@ async fn create_sandbox(
 		volume_mounts:         Vec::new(),
 		s3_mounts:             Vec::new(),
 		resources:             Some(Resources {
-			vcpus:     runner.spec.size.vcpus(),
-			memory_mb: runner.spec.size.memory_mb(),
+			vcpus:     Some(runner.spec.size.vcpus()),
+			memory_mb: Some(runner.spec.size.memory_mb()),
+			grow_only: false,
 		}),
 	};
 	let created = lifecycle::create(state, &team, spec)

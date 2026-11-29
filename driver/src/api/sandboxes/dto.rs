@@ -61,6 +61,11 @@ pub struct NewSandboxBody {
 	#[serde(rename = "templateID")]
 	pub template_id:           String,
 	pub timeout:               Option<i64>,
+	/// Size override (absent = the template's). Here only growing is
+	/// accepted, by cold-booting the template's disk at the new size.
+	pub cpu_count:             Option<u32>,
+	#[serde(rename = "memoryMB")]
+	pub memory_mb:             Option<u64>,
 	pub auto_pause:            Option<bool>,
 	pub auto_pause_memory:     Option<bool>,
 	pub auto_resume:           Option<AutoResume>,

@@ -258,7 +258,13 @@ fn create_spec(team: &Team, body: NewSandboxBody, default_timeout_s: i64) -> Api
 			.map(Into::into)
 			.collect(),
 		s3_mounts,
-		resources: None,
+		resources: (body.cpu_count.is_some() || body.memory_mb.is_some()).then_some(
+			lifecycle::Resources {
+				vcpus:     body.cpu_count,
+				memory_mb: body.memory_mb,
+				grow_only: true,
+			},
+		),
 	})
 }
 
