@@ -161,30 +161,36 @@ pub struct LifecycleDto {
 #[serde(rename_all = "camelCase")]
 pub struct SandboxDetailDto {
 	#[serde(rename = "templateID")]
-	pub template_id:           String,
+	pub template_id:              String,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub alias:                 Option<String>,
+	pub alias:                    Option<String>,
 	#[serde(rename = "sandboxID")]
-	pub sandbox_id:            String,
+	pub sandbox_id:               String,
 	#[serde(rename = "clientID")]
-	pub client_id:             String,
-	pub started_at:            String,
-	pub end_at:                String,
-	pub envd_version:          String,
-	pub envd_access_token:     String,
-	pub allow_internet_access: Option<bool>,
-	pub domain:                Option<String>,
-	pub cpu_count:             u32,
+	pub client_id:                String,
+	pub started_at:               String,
+	pub end_at:                   String,
+	pub envd_version:             String,
+	pub envd_access_token:        String,
+	pub allow_internet_access:    Option<bool>,
+	pub domain:                   Option<String>,
+	pub cpu_count:                u32,
 	#[serde(rename = "memoryMB")]
-	pub memory_mb:             u64,
+	pub memory_mb:                u64,
 	#[serde(rename = "diskSizeMB")]
-	pub disk_size_mb:          u64,
-	pub metadata:              BTreeMap<String, String>,
-	pub state:                 &'static str,
-	pub network:               NetworkConfig,
-	pub lifecycle:             LifecycleDto,
+	pub disk_size_mb:             u64,
+	pub metadata:                 BTreeMap<String, String>,
+	pub state:                    &'static str,
+	pub network:                  NetworkConfig,
+	pub lifecycle:                LifecycleDto,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub volume_mounts:         Option<Vec<MountDto>>,
+	pub volume_mounts:            Option<Vec<MountDto>>,
+	/// Always `null`: vmon has no paused retention (a paused sandbox is kept
+	/// until killed). E2B lists the field as required, and SDKs from e2b 2.67
+	/// fail to parse a response without it.
+	pub paused_retention_seconds: Option<u64>,
+	/// When a paused sandbox will be deleted: always `null`, as above.
+	pub expires_at:               Option<String>,
 }
 
 /// `ListedSandbox`.
@@ -192,24 +198,28 @@ pub struct SandboxDetailDto {
 #[serde(rename_all = "camelCase")]
 pub struct ListedSandboxDto {
 	#[serde(rename = "templateID")]
-	pub template_id:   String,
+	pub template_id:              String,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub alias:         Option<String>,
+	pub alias:                    Option<String>,
 	#[serde(rename = "sandboxID")]
-	pub sandbox_id:    String,
+	pub sandbox_id:               String,
 	#[serde(rename = "clientID")]
-	pub client_id:     String,
-	pub started_at:    String,
-	pub end_at:        String,
-	pub cpu_count:     u32,
+	pub client_id:                String,
+	pub started_at:               String,
+	pub end_at:                   String,
+	pub cpu_count:                u32,
 	#[serde(rename = "memoryMB")]
-	pub memory_mb:     u64,
+	pub memory_mb:                u64,
 	#[serde(rename = "diskSizeMB")]
-	pub disk_size_mb:  u64,
-	pub metadata:      BTreeMap<String, String>,
-	pub state:         &'static str,
-	pub envd_version:  String,
-	pub volume_mounts: Vec<MountDto>,
+	pub disk_size_mb:             u64,
+	pub metadata:                 BTreeMap<String, String>,
+	pub state:                    &'static str,
+	pub envd_version:             String,
+	pub volume_mounts:            Vec<MountDto>,
+	/// Always `null`, as in [`SandboxDetailDto`].
+	pub paused_retention_seconds: Option<u64>,
+	/// Always `null`, as in [`SandboxDetailDto`].
+	pub expires_at:               Option<String>,
 }
 
 /// `GET /admin/sandboxes` item (vmon extension): `ListedSandbox` plus owner
@@ -437,5 +447,30 @@ mod tests {
 		assert_eq!(json["sandboxID"], "i1");
 		assert_eq!(json["clientID"], "6532622b");
 		assert!(json.get("trafficAccessToken").is_none() && json.get("alias").is_none());
+	}
+
+	#[test]
+	fn listed_sandbox_dto_sends_retention_fields_as_null() {
+		let dto = ListedSandboxDto {
+			template_id:              "t".into(),
+			alias:                    None,
+			sandbox_id:               "i1".into(),
+			client_id:                "6532622b".into(),
+			started_at:               "2026-11-30T00:00:00Z".into(),
+			end_at:                   "2026-12-01T00:00:00Z".into(),
+			cpu_count:                2,
+			memory_mb:                1024,
+			disk_size_mb:             4096,
+			metadata:                 BTreeMap::new(),
+			state:                    "paused",
+			envd_version:             "0.6.4".into(),
+			volume_mounts:            vec![],
+			paused_retention_seconds: None,
+			expires_at:               None,
+		};
+		let json = serde_json::to_value(&dto).unwrap();
+		// Present, as null: e2b's SDK requires the keys.
+		assert_eq!(json.get("pausedRetentionSeconds"), Some(&Value::Null));
+		assert_eq!(json.get("expiresAt"), Some(&Value::Null));
 	}
 }
