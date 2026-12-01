@@ -413,6 +413,8 @@ fn listed(row: &SandboxRow, live: &Live) -> Option<ListedSandboxDto> {
 		state,
 		envd_version: row.envd_version.clone(),
 		volume_mounts: row.volume_mounts.iter().map(MountDto::from).collect(),
+		paused_retention_seconds: None,
+		expires_at: None,
 	})
 }
 
@@ -557,6 +559,8 @@ async fn detail(
 			on_timeout:  if row.auto_pause { "pause" } else { "kill" },
 		},
 		volume_mounts: mounts,
+		paused_retention_seconds: None,
+		expires_at: None,
 	};
 	Ok(Json(dto).into_response())
 }

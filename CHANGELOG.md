@@ -36,6 +36,7 @@ All notable changes to this project are recorded here.
 - On AMD, pause, snapshot, fork, and migration succeed while the guest has AMD-V enabled but no nested VM running (for example a guest kernel that enables it at boot): `VM_HSAVE_PA` is saved with the vCPU state. A running nested VM, and VMXON on Intel, are still refused. The VMM integration tests boot their guests with `kvm.enable_virt_at_load=0`, so they pass when run inside a sandbox
 - Snapshots save and restore `IA32_FEATURE_CONTROL`, so VMs start in sandboxes forked from a template snapshot on Intel hosts. Before, the guest kernel crashed (`kvm_spurious_fault`) at the first vCPU; rebuild x86_64 templates captured by earlier releases before using `/dev/kvm` in them (on AMD such sandboxes stopped)
 - Dashboard: empty states in flush cards keep their bottom padding
+- `GET /sandboxes`, `GET /v2/sandboxes` and `GET /sandboxes/{id}` include `pausedRetentionSeconds` and `expiresAt`, as `null` (vmon keeps a paused sandbox until it is killed). E2B's API lists them as required, and the e2b Python SDK from 2.67 failed to list or connect to sandboxes without them (`KeyError: 'pausedRetentionSeconds'`)
 
 ## 0.4.1
 
