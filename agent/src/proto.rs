@@ -3,7 +3,9 @@
 //!
 //! Frame = 9-byte header (`u32 LE payload_len`, `u8 type`, `u32 LE id`) +
 //! payload (≤ [`MAX_PAYLOAD_LEN`]). The host writes [`SYNC`] on connect; the
-//! agent writes one [`SYNC`] when ready (after envd listens on 49983).
+//! agent writes one [`SYNC`] when ready (after envd listens on 49983). A
+//! [`SYNC`] from the agent on an established connection therefore means the
+//! agent restarted: the host drops that connection and connects again.
 //!
 //! Frame types: `REQ=1` (JSON request, `id` chosen by the host), `STDIN=2`,
 //! `STDOUT=3`, `STDERR=4` (empty payload = EOF of that stream), `EXIT=5`
