@@ -20,11 +20,14 @@
 //! bytes in flight; receivers return credit with `WINDOW` after writing data
 //! to its destination. A stream ends when both directions sent `CLOSE` (empty)
 //! or either side aborted. DATA/WINDOW for an unknown stream id is answered
-//! with `CLOSE "unknown stream"`.
+//! with `CLOSE "unknown stream"`. Once the guest side sent its `CLOSE`, either
+//! side aborts the stream when the host direction stays idle for
+//! [`HALF_CLOSE_IDLE`].
 
 use std::{
 	collections::VecDeque,
 	io::{self, Read, Write},
+	time::Duration,
 };
 
 /// Name of the virtio-console port carrying GC4: the VMM announces it with
@@ -72,6 +75,14 @@ pub const FRAME_CLOSE: u8 = 10;
 /// so a smaller window starves bulk transfers (256 KiB held 64 MiB uploads
 /// near 300 MB/s).
 pub const TUNNEL_WINDOW: u32 = 1024 * 1024;
+
+/// How long a tunnel whose guest side closed waits for the host's next `DATA`
+/// before it is aborted.
+///
+/// Without it a host client that never closes (a browser holding a WebSocket
+/// the guest server ended) keeps the guest socket and the agent's thread
+/// forever: one env collected 1,600 such streams in 12 days.
+pub const HALF_CLOSE_IDLE: Duration = Duration::from_secs(60);
 
 pub const PTY_SCROLLBACK_LIMIT: usize = 1 << 20;
 

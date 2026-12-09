@@ -373,7 +373,7 @@ async fn tunnel(
 		));
 	}
 	let vm = manager.live_vm(&id)?;
-	let mut guest = vm.tcp_connect(port).await.map_err(|error| match error {
+	let guest = vm.tcp_connect(port).await.map_err(|error| match error {
 		ConnectError::Refused => ApiError::new(
 			StatusCode::BAD_GATEWAY,
 			"port_closed",
@@ -385,15 +385,14 @@ async fn tunnel(
 	tokio::spawn(async move {
 		match upgrade.await {
 			Ok(upgraded) => {
-				let mut client = TokioIo::new(upgraded);
 				// Full-size DATA frames: tokio's default 8 KiB copy buffer cuts a
 				// bulk upload into 8x the frames, each a separate agent-side
 				// wakeup.
-				let copied = tokio::io::copy_bidirectional_with_sizes(
-					&mut client,
-					&mut guest,
+				let copied = crate::splice::splice(
+					TokioIo::new(upgraded),
+					guest,
 					DATA_CHUNK,
-					DATA_CHUNK,
+					crate::splice::HALF_CLOSE_IDLE,
 				)
 				.await;
 				if let Err(error) = copied {

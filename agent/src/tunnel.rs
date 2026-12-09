@@ -5,6 +5,11 @@
 //! flow control bounds to the advertised window. The GC4 reader thread never
 //! blocks on a socket, so a slow guest peer cannot stall other streams or the
 //! control channel.
+//!
+//! Once the guest peer closed its side, the writer waits at most
+//! [`proto::HALF_CLOSE_IDLE`] between host `DATA` frames before it aborts the
+//! stream: a host client that keeps its end open forever must not pin the
+//! socket and the thread.
 
 use std::{
 	collections::HashMap,
@@ -79,6 +84,8 @@ impl ConnectRequest {
 enum Inbound {
 	Data(Vec<u8>),
 	HalfClose,
+	/// The guest peer closed its side; start the idle clock.
+	GuestEof,
 }
 
 struct Stream {
@@ -90,14 +97,21 @@ struct Stream {
 
 /// All tunnel streams of the agent's GC4 connection.
 pub struct Tunnels {
-	sink:    Arc<dyn FrameSink>,
-	streams: Mutex<HashMap<u32, Arc<Stream>>>,
+	sink:            Arc<dyn FrameSink>,
+	streams:         Mutex<HashMap<u32, Arc<Stream>>>,
+	half_close_idle: Duration,
 }
 
 impl Tunnels {
 	/// Create the table; frames are written to `sink`.
 	pub fn new(sink: Arc<dyn FrameSink>) -> Arc<Self> {
-		Arc::new(Self { sink, streams: Mutex::new(HashMap::new()) })
+		Self::with_half_close_idle(sink, proto::HALF_CLOSE_IDLE)
+	}
+
+	/// [`Self::new`] with another idle limit for streams the guest peer
+	/// closed first.
+	pub fn with_half_close_idle(sink: Arc<dyn FrameSink>, half_close_idle: Duration) -> Arc<Self> {
+		Arc::new(Self { sink, streams: Mutex::new(HashMap::new()), half_close_idle })
 	}
 
 	/// Number of live streams.
@@ -256,6 +270,9 @@ impl Tunnels {
 					if first {
 						let _ = self.sink.send(proto::FRAME_CLOSE, id, &[]);
 						self.forget_if_finished(id, stream);
+						if let Some(queue) = lock(&stream.queue).as_ref() {
+							let _ = queue.send(Inbound::GuestEof);
+						}
 					}
 					return;
 				},
@@ -283,7 +300,23 @@ impl Tunnels {
 		mut socket: TcpStream,
 		rx: &mpsc::Receiver<Inbound>,
 	) {
-		while let Ok(message) = rx.recv() {
+		let mut guest_closed = false;
+		loop {
+			let message = if guest_closed {
+				match rx.recv_timeout(self.half_close_idle) {
+					Ok(message) => message,
+					Err(mpsc::RecvTimeoutError::Timeout) => {
+						self.abort(id, stream, "guest closed; host idle");
+						return;
+					},
+					Err(mpsc::RecvTimeoutError::Disconnected) => return,
+				}
+			} else {
+				match rx.recv() {
+					Ok(message) => message,
+					Err(mpsc::RecvError) => return,
+				}
+			};
 			match message {
 				Inbound::Data(bytes) => {
 					if let Err(err) = socket.write_all(&bytes) {
@@ -301,6 +334,7 @@ impl Tunnels {
 					let _ = socket.shutdown(Shutdown::Write);
 					return;
 				},
+				Inbound::GuestEof => guest_closed = true,
 			}
 		}
 	}
@@ -420,15 +454,54 @@ mod tests {
 	}
 
 	fn open(window: u32) -> (Arc<Recorder>, Arc<Tunnels>, TcpStream) {
+		open_idle(window, proto::HALF_CLOSE_IDLE)
+	}
+
+	fn open_idle(window: u32, idle: Duration) -> (Arc<Recorder>, Arc<Tunnels>, TcpStream) {
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 		let port = listener.local_addr().unwrap().port();
 		let recorder = Arc::new(Recorder::default());
-		let tunnels = Tunnels::new(recorder.clone());
+		let tunnels = Tunnels::with_half_close_idle(recorder.clone(), idle);
 		tunnels.open(1, ConnectRequest { host: "127.0.0.1".into(), port, window });
 		let (peer, _) = listener.accept().unwrap();
 		let frames = recorder.wait_for(|f| resp(f, 1).is_some());
 		assert_eq!(resp(&frames, 1).unwrap(), json!({"ok": true, "window": proto::TUNNEL_WINDOW}));
 		(recorder, tunnels, peer)
+	}
+
+	#[test]
+	fn guest_half_close_lives_while_host_sends_then_aborts_when_idle() {
+		let idle = Duration::from_millis(200);
+		let (recorder, tunnels, mut peer) = open_idle(10, idle);
+		peer.shutdown(Shutdown::Write).unwrap();
+		recorder.wait_for(|f| {
+			f.iter()
+				.any(|f| f.ty == proto::FRAME_CLOSE && f.payload.is_empty())
+		});
+		// Host data more often than the idle limit keeps the stream alive.
+		let mut got = [0u8; 2];
+		for _ in 0..6 {
+			thread::sleep(idle / 2);
+			tunnels.handle_frame(Frame {
+				ty:      proto::FRAME_DATA,
+				id:      1,
+				payload: b"hi".to_vec(),
+			});
+			peer.read_exact(&mut got).unwrap();
+			assert_eq!(&got, b"hi");
+		}
+		assert_eq!(tunnels.len(), 1);
+		// Then the host goes quiet: aborted once the limit passes.
+		let frames = recorder.wait_for(|f| f.iter().any(|f| f.payload == b"guest closed; host idle"));
+		assert_eq!(
+			frames
+				.iter()
+				.filter(|f| f.ty == proto::FRAME_CLOSE && !f.payload.is_empty())
+				.count(),
+			1
+		);
+		assert!(tunnels.is_empty());
+		assert!(matches!(peer.read(&mut got), Ok(0) | Err(_)));
 	}
 
 	#[test]
