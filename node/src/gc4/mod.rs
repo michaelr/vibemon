@@ -27,7 +27,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
 	io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-	sync::{mpsc, oneshot},
+	sync::{Notify, mpsc, oneshot},
 	task::AbortHandle,
 	time::Instant,
 };
@@ -62,30 +62,48 @@ fn encode(ty: u8, id: u32, payload: &[u8]) -> Vec<u8> {
 	out
 }
 
-/// Reads the next frame, skipping in-band SYNC markers. `Ok(None)` = clean EOF.
+/// One unit read from the agent channel.
+enum Incoming {
+	Frame(Frame),
+	/// A SYNC marker. The agent writes one only when it starts, so on an
+	/// established connection it means the agent restarted.
+	Sync,
+}
+
+/// Reads the next frame or SYNC marker. `Ok(None)` = clean EOF.
+async fn read_incoming<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Incoming>> {
+	let mut header = [0u8; proto::HEADER_LEN];
+	let first = reader.read(&mut header[..1]).await?;
+	if first == 0 {
+		return Ok(None);
+	}
+	reader.read_exact(&mut header[1..]).await?;
+	if header == proto::SYNC {
+		return Ok(Some(Incoming::Sync));
+	}
+	let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+	if len > proto::MAX_PAYLOAD_LEN {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidData,
+			format!("GC4 frame of {len} bytes exceeds the limit"),
+		));
+	}
+	let ty = header[4];
+	let id = u32::from_le_bytes([header[5], header[6], header[7], header[8]]);
+	let mut payload = vec![0u8; len];
+	reader.read_exact(&mut payload).await?;
+	Ok(Some(Incoming::Frame(Frame { ty, id, payload: Bytes::from(payload) })))
+}
+
+/// Reads the next frame, skipping SYNC markers (the fake agents' side).
+#[cfg(test)]
 async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Frame>> {
 	loop {
-		let mut header = [0u8; proto::HEADER_LEN];
-		let first = reader.read(&mut header[..1]).await?;
-		if first == 0 {
-			return Ok(None);
+		match read_incoming(reader).await? {
+			Some(Incoming::Frame(frame)) => return Ok(Some(frame)),
+			Some(Incoming::Sync) => {},
+			None => return Ok(None),
 		}
-		reader.read_exact(&mut header[1..]).await?;
-		if header == proto::SYNC {
-			continue;
-		}
-		let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-		if len > proto::MAX_PAYLOAD_LEN {
-			return Err(io::Error::new(
-				io::ErrorKind::InvalidData,
-				format!("GC4 frame of {len} bytes exceeds the limit"),
-			));
-		}
-		let ty = header[4];
-		let id = u32::from_le_bytes([header[5], header[6], header[7], header[8]]);
-		let mut payload = vec![0u8; len];
-		reader.read_exact(&mut payload).await?;
-		return Ok(Some(Frame { ty, id, payload: Bytes::from(payload) }));
 	}
 }
 
@@ -152,6 +170,9 @@ enum Route {
 struct Table {
 	routes: Mutex<Routes>,
 	tx:     mpsc::UnboundedSender<Vec<u8>>,
+	/// Wakes the writer task to close the socket once the connection failed,
+	/// even while streams still hold the table.
+	closed: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -244,6 +265,9 @@ impl Table {
 			routes.closed = Some(reason.to_owned());
 			std::mem::take(&mut routes.map)
 		};
+		// The VMM serves one client at a time: the next connection is accepted
+		// only once this socket is closed.
+		self.closed.notify_one();
 		for (_, route) in routes {
 			match route {
 				Route::Request(done) => drop(done.send(Err(reason.to_owned()))),
@@ -377,14 +401,22 @@ impl AgentClient {
 	{
 		let (mut read_half, mut write_half) = tokio::io::split(stream);
 		let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-		let table = Arc::new(Table { routes: Mutex::new(Routes::default()), tx });
+		let closed = Arc::new(Notify::new());
+		let table =
+			Arc::new(Table { routes: Mutex::new(Routes::default()), tx, closed: Arc::clone(&closed) });
 
 		let writer_table = Arc::downgrade(&table);
 		tokio::spawn(async move {
 			let result = async {
 				write_half.write_all(&proto::SYNC).await?;
-				while let Some(frame) = rx.recv().await {
-					write_half.write_all(&frame).await?;
+				loop {
+					tokio::select! {
+						frame = rx.recv() => match frame {
+							Some(frame) => write_half.write_all(&frame).await?,
+							None => break,
+						},
+						() = closed.notified() => break,
+					}
 				}
 				write_half.shutdown().await
 			}
@@ -399,8 +431,11 @@ impl AgentClient {
 		let reader_table = Arc::clone(&table);
 		let reader = tokio::spawn(async move {
 			let reason = loop {
-				match read_frame(&mut read_half).await {
-					Ok(Some(frame)) => reader_table.dispatch(frame),
+				match read_incoming(&mut read_half).await {
+					Ok(Some(Incoming::Frame(frame))) => reader_table.dispatch(frame),
+					// The VMM keeps this connection across a guest agent restart,
+					// and the new agent waits for a SYNC from a new connection.
+					Ok(Some(Incoming::Sync)) => break "guest agent restarted".to_owned(),
 					Ok(None) => break "agent connection closed".to_owned(),
 					Err(error) => break format!("agent connection failed: {error}"),
 				}

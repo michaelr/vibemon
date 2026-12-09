@@ -336,3 +336,70 @@ async fn lost_connection_fails_pending_streams_and_requests() {
 	assert!(client.is_closed());
 	assert!(client.ping().await.is_err());
 }
+
+/// Answers one `hello` or `ping`; `false` once the connection ended.
+async fn answer<R, W>(reader: &mut R, writer: &mut W) -> bool
+where
+	R: AsyncRead + Unpin,
+	W: AsyncWrite + Unpin,
+{
+	let Ok(Some(frame)) = read_frame(reader).await else {
+		return false;
+	};
+	let req: Value = serde_json::from_slice(&frame.payload).unwrap();
+	let resp = match serde_json::from_value::<Op>(req["op"].clone()).unwrap() {
+		Op::Hello => json!({ "ok": true, "epoch": req["epoch"] }),
+		Op::Ping => json!({ "ok": true }),
+		op => panic!("unexpected op {op:?}"),
+	};
+	let frame = encode(proto::FRAME_RESP, frame.id, resp.to_string().as_bytes());
+	writer.write_all(&frame).await.is_ok()
+}
+
+/// Guest agent behind an `agent.sock` that, like the VMM's, serves one client
+/// at a time. It answers `hello`, then restarts at the next request: the new
+/// agent announces itself with a SYNC on the same connection and answers only
+/// a client that connects after it.
+fn restarting_agent(path: &std::path::Path) {
+	let listener = tokio::net::UnixListener::bind(path).expect("bind agent socket");
+	tokio::spawn(async move {
+		let (stream, _) = listener.accept().await.expect("accept");
+		let (mut reader, mut writer) = tokio::io::split(stream);
+		assert!(answer(&mut reader, &mut writer).await, "hello");
+		read_frame(&mut reader).await.unwrap().expect("request");
+		writer.write_all(&proto::SYNC).await.unwrap();
+		while let Ok(Some(_)) = read_frame(&mut reader).await {}
+		drop((reader, writer));
+
+		let (stream, _) = listener.accept().await.expect("accept");
+		let (mut reader, mut writer) = tokio::io::split(stream);
+		while answer(&mut reader, &mut writer).await {}
+	});
+}
+
+#[tokio::test]
+async fn agent_restart_fails_the_connection_and_frees_the_socket_for_the_next() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("agent.sock");
+	restarting_agent(&path);
+	let old = AgentClient::connect(&path, Duration::from_secs(10))
+		.await
+		.expect("first connection");
+	let error = tokio::time::timeout(Duration::from_secs(5), old.ping())
+		.await
+		.expect("the request failed without waiting for its timeout")
+		.expect_err("the agent restarted");
+	assert!(error.to_string().contains("guest agent restarted"), "{error}");
+	assert!(old.is_closed());
+	// The old client is still held (the VM keeps it until it is replaced) and
+	// must not keep the VMM's only client slot.
+	let new = tokio::time::timeout(
+		Duration::from_secs(5),
+		AgentClient::connect(&path, Duration::from_secs(10)),
+	)
+	.await
+	.expect("reconnected without waiting for the old client")
+	.expect("second connection");
+	new.ping().await.expect("ping on the new connection");
+	drop(old);
+}
