@@ -23,7 +23,11 @@ use rustls::{
 	pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use vmon_node::client::{NodeClient, NodeError};
+use vmon_node::{
+	client::{NodeClient, NodeError},
+	gc4::DATA_CHUNK,
+	splice::HALF_CLOSE_IDLE,
+};
 
 use super::{response::ProxyError, target::Target};
 
@@ -135,8 +139,14 @@ async fn splice(client: OnUpgrade, upstream: OnUpgrade) {
 			return;
 		},
 	};
-	let (mut client, mut upstream) = (TokioIo::new(client), TokioIo::new(upstream));
-	if let Err(error) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+	let copied = vmon_node::splice::splice(
+		TokioIo::new(client),
+		TokioIo::new(upstream),
+		DATA_CHUNK,
+		HALF_CLOSE_IDLE,
+	)
+	.await;
+	if let Err(error) = copied {
 		tracing::debug!(%error, "upgraded stream ended");
 	}
 }

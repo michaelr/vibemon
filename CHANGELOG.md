@@ -36,6 +36,7 @@ All notable changes to this project are recorded here.
 - On AMD, pause, snapshot, fork, and migration succeed while the guest has AMD-V enabled but no nested VM running (for example a guest kernel that enables it at boot): `VM_HSAVE_PA` is saved with the vCPU state. A running nested VM, and VMXON on Intel, are still refused. The VMM integration tests boot their guests with `kvm.enable_virt_at_load=0`, so they pass when run inside a sandbox
 - Snapshots save and restore `IA32_FEATURE_CONTROL`, so VMs start in sandboxes forked from a template snapshot on Intel hosts. Before, the guest kernel crashed (`kvm_spurious_fault`) at the first vCPU; rebuild x86_64 templates captured by earlier releases before using `/dev/kvm` in them (on AMD such sandboxes stopped)
 - Dashboard: empty states in flush cards keep their bottom padding
+- A guest connection whose guest side closed first (a WebSocket the guest server ended) is aborted when its client sends nothing for 60 s. Before, a client that never closed its end kept the guest socket and an agent thread forever: an env collected 1,600 sockets in CLOSE-WAIT and as many threads in 12 days. The agent enforces it too, so a guest with the new agent recovers behind an older node
 
 ## 0.4.1
 

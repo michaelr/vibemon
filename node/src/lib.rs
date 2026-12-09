@@ -28,6 +28,7 @@ pub mod paused_store;
 pub mod s3fs;
 pub mod sandbox;
 pub mod server;
+pub mod splice;
 pub mod vm;
 pub mod volumes;
 
