@@ -3,6 +3,14 @@
 //! virtio-console port (plus envd), doing PID-1 init duties first when running
 //! as PID 1.
 
+/// mimalloc instead of musl's mallocng. envd runs for weeks, and under its mix
+/// of tunnel, envd and process threads mallocng kept fragmented pages: envd's
+/// anonymous memory grew ~50 MB a day in idle envs (6.5 → 34 MB in 40 minutes
+/// of tunnel, `/metrics` and exec traffic, where mimalloc stayed at ~19 MB).
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(target_os = "linux")]
 fn main() {
 	let args: Vec<String> = std::env::args().collect();

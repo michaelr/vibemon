@@ -36,6 +36,7 @@ All notable changes to this project are recorded here.
 - On AMD, pause, snapshot, fork, and migration succeed while the guest has AMD-V enabled but no nested VM running (for example a guest kernel that enables it at boot): `VM_HSAVE_PA` is saved with the vCPU state. A running nested VM, and VMXON on Intel, are still refused. The VMM integration tests boot their guests with `kvm.enable_virt_at_load=0`, so they pass when run inside a sandbox
 - Snapshots save and restore `IA32_FEATURE_CONTROL`, so VMs start in sandboxes forked from a template snapshot on Intel hosts. Before, the guest kernel crashed (`kvm_spurious_fault`) at the first vCPU; rebuild x86_64 templates captured by earlier releases before using `/dev/kvm` in them (on AMD such sandboxes stopped)
 - Dashboard: empty states in flush cards keep their bottom padding
+- The guest agent (envd) no longer grows without bound in long-running sandboxes. musl's allocator kept the fragmented pages of its tunnel, envd and process threads: envd's memory grew by about 50 MB a day in idle sandboxes (450 MB after a week) and much faster under traffic, at an OOM score that makes the kernel kill everything else first. The agent now uses mimalloc, which stays flat under the same load. Takes effect in templates built with the new agent
 
 ## 0.4.1
 
