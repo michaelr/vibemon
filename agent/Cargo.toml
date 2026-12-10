@@ -31,6 +31,9 @@ parking_lot.workspace = true
 pbjson = "0.9"
 pbjson-types = "0.9"
 percent-encoding.workspace = true
+# The agent binary's allocator: musl's malloc fragments under the agent's mix
+# of threads (see `GLOBAL` in main.rs).
+mimalloc = { version = "0.1", default-features = false }
 prost = "0.14"
 ruzstd = "0.9"
 sha2.workspace = true
